@@ -31,6 +31,10 @@
 #include <cstdlib>
 #include <chrono>
 #include <algorithm>
+#include <thread>
+#include <atomic>
+#include <mutex>
+#include <condition_variable>
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #define KEEP EMSCRIPTEN_KEEPALIVE
@@ -327,6 +331,110 @@ static inline void bspline(float p, int& c, float w[3], float& d) {
     w[2] = 0.5f * (0.5f + d) * (0.5f + d);
 }
 
+// ================================================================ スレッド
+// ★WASM でも std::thread はそのまま使える。Emscripten が pthread を Web Worker の
+//   上に実装しているので、std::thread / std::atomic / std::mutex はソース無改変で動く。
+//   条件は SharedArrayBuffer が使えること ＝ ページに COOP/COEP ヘッダが要る。
+//   GitHub Pages はヘッダを付けられないので、サービスワーカで自分に付け直す。
+//
+//   どこを割るかは実測で決めた（1描画コマ・27,449 粒子・18 サブステップ）:
+//     G2P        16.1 ms  集めるだけ。粒子ごとに独立 → そのまま割れる
+//     P2G2       12.9 ms  撒く。同じ節点に複数が書く  → z 方向の色分けで割る
+//     P2G1        4.5 ms  同上
+//     updateGrid  2.1 ms  節点ごと                    → そのまま割れる
+//
+// ★待っているワーカーは **寝かせる**。最初スピンで待たせていたら、直列区間の
+//   CPU を奪ってしまい 2 スレッドから先がまったく速くならなかった（35.8→28.8 で頭打ち）。
+//   起こすのは条件変数。ただし **呼び出し側（ブラウザのメインスレッド）は眠れない**
+//   （Atomics.wait が禁止）ので、そちらは自分のぶんを働いてからスピンで待つ。
+static int NTHREAD = 1;
+static std::atomic<int>  g_done{0};
+static std::atomic<bool> g_quit{false};
+static void (*g_fn)(int, int) = nullptr;
+static std::vector<std::thread> g_workers;
+static std::mutex g_mtx;
+static std::condition_variable g_cv;
+static int g_genv = 0;
+
+static void par_worker(int tid) {
+    // ★世代は **いま** の値から始める。0 から始めると、スレッド数を変えて
+    //   作り直したときに新しいワーカーが「まだ見ていない世代」だと勘違いして、
+    //   前回のジョブをいきなり実行してしまう（スレッド数を変えると落ちていた）。
+    int seen;
+    { std::lock_guard<std::mutex> lk(g_mtx); seen = g_genv; }
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(g_mtx);
+            g_cv.wait(lk, [&] { return g_genv != seen || g_quit.load(std::memory_order_relaxed); });
+            if (g_quit.load(std::memory_order_relaxed)) return;
+            seen = g_genv;
+        }
+        g_fn(tid, NTHREAD);
+        g_done.fetch_add(1, std::memory_order_release);
+    }
+}
+static inline void par_run(void (*fn)(int, int)) {
+    if (NTHREAD <= 1) { fn(0, 1); return; }
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        g_fn = fn;
+        g_done.store(0, std::memory_order_relaxed);
+        ++g_genv;
+    }
+    g_cv.notify_all();
+    fn(0, NTHREAD);
+    while (g_done.load(std::memory_order_acquire) < NTHREAD - 1) std::this_thread::yield();
+}
+static void par_shutdown() {
+    if (g_workers.empty()) return;
+    { std::lock_guard<std::mutex> lk(g_mtx); g_quit.store(true, std::memory_order_relaxed); ++g_genv; }
+    g_cv.notify_all();
+    for (auto& t : g_workers) t.join();
+    g_workers.clear();
+    g_quit.store(false, std::memory_order_relaxed);
+}
+// ★スレッド数は **起動時に一度だけ** 決める。
+//   途中で作り直そうとすると par_shutdown() が join することになるが、
+//   Emscripten のメインスレッドからの join はイベントループを止めるので固まる
+//   （実際、走らせたら 2 スレッド目で無反応になった）。
+//   数を変えたいときはページを読み直す。
+static void par_init(int n) {
+    if (!g_workers.empty()) return;
+    if (n < 1) n = 1;
+    if (n > 16) n = 16;
+    NTHREAD = n;
+    for (int i = 1; i < n; ++i) g_workers.emplace_back(par_worker, i);
+}
+static inline void par_split(int total, int tid, int nth, int& a, int& b) {
+    int q = total / nth, r = total % nth;
+    a = tid * q + (tid < r ? tid : r);
+    b = a + q + (tid < r ? 1 : 0);
+}
+
+// P2G の色分け用。粒子がどの z ブロックに属するかを先に配ってしまう。
+// ★毎回 pars[] を舐めて z を読むと、1粒子 68B のキャッシュラインを
+//   色の数×スレッド数だけ引くことになる。1バイトの表にしておけば L1 に載る。
+static std::vector<uint8_t> pblock;
+static int g_color = 0;
+static int g_nblk  = 2;
+static void pblock_range(int tid, int nth) {
+    int pa, pb; par_split((int)pars.size(), tid, nth, pa, pb);
+    const float sc = (float)g_nblk / (float)GZ;
+    for (int p = pa; p < pb; ++p) {
+        int b = (int)(pars[p].z * sc);
+        if (b < 0) b = 0; if (b >= g_nblk) b = g_nblk - 1;
+        pblock[p] = (uint8_t)b;
+    }
+}
+static void build_pblock() {
+    g_nblk = 2 * NTHREAD;
+    int minw = GZ / 3;
+    if (minw < 2) minw = 2;
+    if (g_nblk > minw) g_nblk = minw;
+    pblock.resize(pars.size());
+    par_run(pblock_range);
+}
+
 // ================================================================ 表面張力（CSF）
 // ★写真（Blender の物理シミュレーション）にあって、こちらに無かったのがこれ。
 //   表面張力が無いと、薄いリボンは伸びる前に **粒に散る**。雫も丸くならない。
@@ -401,12 +509,14 @@ static float stable_dt(float vmax, float shear) {
     return dt;
 }
 
-static void step_once() {
+static void p2g1_color(int tid, int nth) {
+    (void)nth;
     const size_t N = pars.size();
-    std::fill(grid.begin(), grid.end(), 0.0f);
-
     // ---- P2G 1: 質量と運動量（APIC）----
+    const int blk = 2 * tid + g_color;
+    if (blk >= g_nblk) return;
     for (size_t p = 0; p < N; ++p) {
+        if (pblock[p] != blk) continue;
         Par& q = pars[p];
         int ci, cj, ck; float wx[3], wy[3], wz[3], dx_, dy_, dz_;
         bspline(q.x, ci, wx, dx_); bspline(q.y, cj, wy, dy_); bspline(q.z, ck, wz, dz_);
@@ -431,11 +541,16 @@ static void step_once() {
         }
     }
 
-    // ---- 表面張力の法線（質量が確定したここで作る）----
-    if (gammaSim > 0.0f) surface_normals();
+}
 
+static void p2g2_color(int tid, int nth) {
+    (void)nth;
+    const size_t N = pars.size();
     // ---- P2G 2: 密度 → Tait（負圧は捨てる）→ 応力 ----
+    const int blk = 2 * tid + g_color;
+    if (blk >= g_nblk) return;
     for (size_t p = 0; p < N; ++p) {
+        if (pblock[p] != blk) continue;
         Par& q = pars[p];
         int ci, cj, ck; float wx[3], wy[3], wz[3], dx_, dy_, dz_;
         bspline(q.x, ci, wx, dx_); bspline(q.y, cj, wy, dy_); bspline(q.z, ck, wz, dz_);
@@ -483,6 +598,9 @@ static void step_once() {
         }
     }
 
+}
+
+static void update_grid_range(int tid, int nth) {
     // ---- updateGrid: v /= m、重力、そして **回転体の壁** ----
     // ★umi は箱だったので「i が端なら vx = 0」で済んだ。グラスは軸対称なので、
     //   壁の外向き法線 n = normalize(nx, −R'(y), nz) を作って、そこへ向かう成分だけ落とす。
@@ -490,7 +608,8 @@ static void step_once() {
     const float gdt = GRAV * DT;
     const float rimY = g_rimY(), floorY = g_floorY();
     const float RinFloor = prof_Ri(floorY + 0.01f);
-    for (int k = 0; k < GZ; ++k) {
+    int ka, kb; par_split(GZ, tid, nth, ka, kb);
+    for (int k = ka; k < kb; ++k) {
         float zc = k + 0.5f - G_CZ;
         for (int j = 0; j < GY; ++j) {
             float yc = j + 0.5f;
@@ -564,9 +683,19 @@ static void step_once() {
         }
     }
 
+}
+
+// G2P は集めるだけなので粒子ごとに完全に独立。★MPM の 45% がここ。
+//   共有は vmax と |C|max の最大値だけなので、スレッドごとに持って後で畳む。
+static float g_vmax2[16], g_shear[16];
+static void g2p_range(int tid, int nth) {
     // ---- G2P: 速度と C を集め直し、位置を進め、壁のバネ ----
+    const size_t N = pars.size();
+    const float rimY = g_rimY(), floorY = g_floorY();
     const float ws = wallWS, kk = 3.0f;
-    for (size_t p = 0; p < N; ++p) {
+    float vmax2Loc = 0.0f, shearLoc = 0.0f;
+    int pa, pb; par_split((int)N, tid, nth, pa, pb);
+    for (size_t p = (size_t)pa; p < (size_t)pb; ++p) {
         Par& q = pars[p];
         int ci, cj, ck; float wx[3], wy[3], wz[3], dx_, dy_, dz_;
         bspline(q.x, ci, wx, dx_); bspline(q.y, cj, wy, dy_); bspline(q.z, ck, wz, dz_);
@@ -651,7 +780,7 @@ static void step_once() {
               float sc = sqrtf(velCap2 / sp2);
               q.vx *= sc; q.vy *= sc; q.vz *= sc; sp2 = velCap2;
           }
-          if (sp2 > vmax2Cur) vmax2Cur = sp2; }
+          if (sp2 > vmax2Loc) vmax2Loc = sp2; }
 
         // ---- 泡 ----
         // 気泡を巻き込んだ水は白く散乱する。生まれるのは一瞬、消えるのはゆっくり。
@@ -663,11 +792,39 @@ static void step_once() {
         float shear = 0.0f;
         for (int i = 0; i < 9; ++i) shear += q.C[i] * q.C[i];
         shear = sqrtf(shear);
-        if (shear > shearMaxCur) shearMaxCur = shear;
+        if (shear > shearLoc) shearLoc = shear;
         float gen = clampf((2.90f - q.dens) * (1.0f / 1.90f), 0, 1)
                   * clampf((shear - foamShear) / (2.4f * foamShear), 0, 1);
         q.foam *= foamDecay;
         if (gen > q.foam) q.foam = gen;
+    }
+    g_vmax2[tid] = vmax2Loc; g_shear[tid] = shearLoc;
+}
+
+static void step_once() {
+    const size_t N = pars.size();
+    std::fill(grid.begin(), grid.end(), 0.0f);
+
+    // ---- P2G は「撒く」ので同じ節点に複数の粒子が書く。z 方向を 2·スレッド数の
+    //      ブロックに切り、偶数ブロック → 奇数ブロックの2回に分けて撒く。
+    //      隣り合う偶数ブロックの間には必ず奇数ブロックが挟まるので、
+    //      同時に走るブロック同士は書く節点が重ならない。
+    build_pblock();
+    g_color = 0; par_run(p2g1_color);
+    g_color = 1; par_run(p2g1_color);
+
+    // ---- 表面張力の法線（質量が確定したここで作る）----
+    if (gammaSim > 0.0f) surface_normals();
+
+    g_color = 0; par_run(p2g2_color);
+    g_color = 1; par_run(p2g2_color);
+
+    par_run(update_grid_range);
+
+    par_run(g2p_range);
+    for (int t = 0; t < NTHREAD; ++t) {
+        if (g_vmax2[t] > vmax2Cur) vmax2Cur = g_vmax2[t];
+        if (g_shear[t] > shearMaxCur) shearMaxCur = g_shear[t];
     }
 }
 
@@ -1236,10 +1393,9 @@ static void build_grain() {
 }
 static inline int grain_at(int x, int y) { return grainT[((y & 255) << 8) | (x & 255)]; }
 
-static void bake_background() {
-    bgClean.assign((size_t)FW * FH, 0);
-    bgOut.assign((size_t)FW * FH, 0);
-    for (int y = 0; y < FH; ++y)
+static void bake_bg_rows(int tid, int nth) {
+    int ra, rb; par_split(FH, tid, nth, ra, rb);
+    for (int y = ra; y < rb; ++y)
         for (int x = 0; x < FW; ++x) {
             float dx, dy, dz; ray_full(x + 0.5f, y + 0.5f, dx, dy, dz);
             float r, g, b; scene_color(camX, camY, camZ, dx, dy, dz, r, g, b);
@@ -1257,9 +1413,39 @@ static void bake_background() {
             bgOut[o] = rgb(cl255(r * 255 + gn), cl255(g * 255 + gn), cl255(b * 255 + gn));
         }
 }
+static void bake_background() {
+    bgClean.assign((size_t)FW * FH, 0);
+    bgOut.assign((size_t)FW * FH, 0);
+    par_run(bake_bg_rows);
+}
 
 // ガラスを焼く。★カメラが動かない限り、これは1回だけ。
 static double tBake = 0;
+
+// 焼きの1サンプル目。行を人数で割るだけ。
+static void bake_glass_rows(int tid, int nth) {
+    int ra, rb; par_split(gbY1 - gbY0 + 1, tid, nth, ra, rb);
+    for (int y = gbY0 + ra; y < gbY0 + rb; ++y)
+        for (int x = gbX0; x <= gbX1; ++x) {
+            float dx, dy, dz; ray_full(x + 0.5f, y + 0.5f, dx, dy, dz);
+            GRes R; trace_glass(camX, camY, camZ, dx, dy, dz, R);
+            size_t o = (size_t)y * FW + x;
+            if (!R.hit) continue;
+            gCov[o] = 255;
+            gDep[o] = R.depth;
+            gAddP[o] = packc(R.add[0], R.add[1], R.add[2], ADD_SCALE);
+            gMulP[o] = packc(R.mul[0], R.mul[1], R.mul[2], 1.0f);
+            gBackP[o] = packc(R.back[0], R.back[1], R.back[2], BACK_SCALE);
+            if (R.cav) {
+                gCav[o] = 1;
+                int ox = (int)lrintf(R.csx - (x + 0.5f)), oy = (int)lrintf(R.csy - (y + 0.5f));
+                if (ox < -30000) ox = -30000; if (ox > 30000) ox = 30000;
+                if (oy < -30000) oy = -30000; if (oy > 30000) oy = 30000;
+                gOff[o * 2] = (int16_t)ox; gOff[o * 2 + 1] = (int16_t)oy;
+            }
+        }
+}
+
 static void bake_glass() {
     const size_t NP = (size_t)FW * FH;
     gCov.assign(NP, 0); gCav.assign(NP, 0);
@@ -1297,22 +1483,8 @@ static void bake_glass() {
         gBackP[o] = packc(R.back[0], R.back[1], R.back[2], BACK_SCALE);
     };
 
-    // --- 1サンプル ---
-    for (int y = gbY0; y <= gbY1; ++y)
-        for (int x = gbX0; x <= gbX1; ++x) {
-            float dx, dy, dz; ray_full(x + 0.5f, y + 0.5f, dx, dy, dz);
-            GRes R; trace_glass(camX, camY, camZ, dx, dy, dz, R);
-            size_t o = (size_t)y * FW + x;
-            if (!R.hit) continue;
-            store(o, R, 1.0f);
-            if (R.cav) {
-                gCav[o] = 1;
-                int ox = (int)lrintf(R.csx - (x + 0.5f)), oy = (int)lrintf(R.csy - (y + 0.5f));
-                if (ox < -30000) ox = -30000; if (ox > 30000) ox = 30000;
-                if (oy < -30000) oy = -30000; if (oy > 30000) oy = 30000;
-                gOff[o * 2] = (int16_t)ox; gOff[o * 2 + 1] = (int16_t)oy;
-            }
-        }
+    // --- 1サンプル。★行で割る。1画素ずつ完全に独立なので素直に並列化できる。 ---
+    par_run(bake_glass_rows);
 
     // --- 隣と食い違う所だけ 2x2 で撃ち直す（輪郭と、屈折が暴れる所）---
     // ★全画素を 4 倍にすると焼き直しが 4 倍になる。差が出る所だけで十分。
@@ -2088,7 +2260,7 @@ KEEP void sim_reset() {
     frameNo = 0;
 }
 
-KEEP int sim_init(int seed, int) {
+KEEP int sim_init(int seed, int threads) {
     if (seed == 0) {
         uint64_t t = (uint64_t)std::chrono::system_clock::now().time_since_epoch().count();
         seed = (int)(t ^ (t >> 32));
@@ -2097,6 +2269,18 @@ KEEP int sim_init(int seed, int) {
     for (int i = 0; i < 8; ++i) rnd();
     build_luts();
     build_grain();
+    // スレッド数。0 を渡すと自動で決める。
+    // ★実測では 3〜4 で頭打ちになる（1粒子あたり 27 節点を触るので帯域律速）。
+    //   効率コアまで使っても伸びないし、ブラウザには合成用に1本残したい。
+    //   なので「論理コアの半分、上限 4」を既定にする。
+    if (threads <= 0) {
+        unsigned hc = std::thread::hardware_concurrency();
+        int n = hc ? (int)hc : 1;
+        n = n > 2 ? n / 2 : 1;
+        if (n > 4) n = 4;
+        threads = n;
+    }
+    par_init(threads);
     px.assign((size_t)FW * FH, 0);
     depthBuf.assign((size_t)FW * FH, BIG);
     tmpBuf.assign((size_t)FW * FH, 0.0f);
@@ -2132,6 +2316,7 @@ KEEP void sim_set(int id, double v) {
     case 20: p_tension = clampf((float)v, 0.0f, 6.0f); calc_tension(); break;
     case 21: p_wobble  = clampf((float)v, 0.0f, 12.0f); break;
     case 22: p_wallfric = clampf((float)v, 0.0f, 20.0f); calc_scale(); break;
+    case 23: break;   // スレッド数は sim_init の第2引数で決める（途中変更は不可）
     case 13: p_hud = v > 0.5 ? 1 : 0; break;
     case 14: set_rs((int)(v + 0.5)); break;
     case 15: p_fill = clampf((float)v, 0.0f, 0.95f); break;
@@ -2156,7 +2341,8 @@ KEEP double sim_get(int id) {
     case 5: return (double)camR;
     case 6: return (double)(p_pouring && waterLevel < p_fill ? 1 : 0);
     case 7: return tBake;
-    case 8: return (double)lastNS;   // レベルを変えると C 側で引き直すので JS から読み戻す
+    case 8: return (double)lastNS;
+    case 17: return (double)NTHREAD;   // レベルを変えると C 側で引き直すので JS から読み戻す
     // ---- 物理スケール（HUD と自己テスト用）----
     case 9:  return (double)MM_PER_CELL;                       // 1マス [mm]
     case 10: return (double)MS_PER_TU;                         // 1tu [ms]
@@ -2264,7 +2450,7 @@ int main(int argc, char** argv) {
     if (const char* e = getenv("LEVEL")) p_level = atoi(e);
     if (const char* e = getenv("SCENE")) p_scene = atoi(e);
     if (const char* e = getenv("FILL"))  p_fill = (float)atof(e);
-    sim_init(12345, 0);
+    { const char* e = getenv("THREADS"); sim_init(12345, e ? atoi(e) : 0); }
     if (const char* e = getenv("SUB"))    sim_set(2, atof(e));
     if (const char* e = getenv("STIFF"))  sim_set(0, atof(e));
     if (const char* e = getenv("FILLV"))  sim_set(15, atof(e));
@@ -2280,6 +2466,7 @@ int main(int argc, char** argv) {
     if (const char* e = getenv("CFL"))    CFL_ADV = (float)atof(e);
     if (const char* e = getenv("CFLD"))   CFL_DEF = (float)atof(e);
     if (const char* e = getenv("CTAU"))   C_TAU = (float)atof(e);
+
     if (const char* e = getenv("FLOW"))   sim_set(12, atof(e));
     if (const char* e = getenv("SPOUT"))  sim_set(18, atof(e));
     if (const char* e = getenv("TILT"))   sim_set(19, atof(e));
@@ -2317,6 +2504,7 @@ int main(int argc, char** argv) {
         b[(size_t)i*3+0] = c & 0xFF; b[(size_t)i*3+1] = (c >> 8) & 0xFF; b[(size_t)i*3+2] = (c >> 16) & 0xFF;
     }
     stbi_write_png(out, FW, FH, 3, b.data(), FW * 3);
+    par_shutdown();
     double ds = 0, dmin = 1e9, dmax = -1e9, vmax = 0, fmax = 0;
     for (const Par& q : pars) {
         ds += q.dens; if (q.dens < dmin) dmin = q.dens; if (q.dens > dmax) dmax = q.dens;
