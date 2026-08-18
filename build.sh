@@ -2,7 +2,7 @@
 # Build Glass OS to wasmdist/<name>/  (usage: ./build.sh <name>)
 # ABI / EXPORT_NAME(createSim) / 出力名(sim.js) は umi_emu_cpp・hanabi_emu_cpp と共通。
 set -e; cd "$(dirname "$0")"
-EMSDK="${EMSDK:-/c/prog/emsdk/emsdk}"
+EMSDK="${EMSDK:-$HOME/emsdk}"
 export EM_CONFIG="$EMSDK/.emscripten"
 export PATH="$EMSDK/upstream/emscripten:$EMSDK/upstream/bin:$PATH"
 NAME="${1:-glass_os}"

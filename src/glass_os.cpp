@@ -703,7 +703,7 @@ static inline void ray_full(float sx, float sy, float& dx, float& dy, float& dz)
 static const float BD_LO[3]   = { 0.030f, 0.085f, 0.145f };   // 低いところの地色
 static const float BD_HI[3]   = { 0.015f, 0.068f, 0.128f };   // 高いところの地色（四隅）
 static const float GLOW_A[3]  = { 1.090f, 1.220f, 1.250f };   // 芯の振幅。★合計 1 を超える＝白く飛ぶ
-static const float TBL_C[3]   = { 0.300f, 0.310f, 0.480f };   // 台の地色（紫）
+static const float TBL_C[3]   = { 0.352f, 0.356f, 0.618f };   // 台の地色（紫）。写真の (68,76,114) に合わせた   // 台の地色（紫）
 
 static void backdrop_color(float hx, float hy, float hz, float blur, float& r, float& g, float& b) {
     // ★床より下は無い（ホリゾントは床から立ち上がる）。ここを切らないと、
@@ -772,10 +772,10 @@ static void scene_color(float px_, float py_, float pz_, float dx, float dy, flo
                 float Rb = prof_Ro(G_Y0);
                 float d = rr - Rb;
                 if (d > 0.0f) {
-                    float sh = expf(-(d * d) / (0.55f * G_RMAX * 0.55f * G_RMAX));
+                    float sh = expf(-(d * d) / (0.50f * G_RMAX * 0.50f * G_RMAX));
                     float toG = (ex * gsx + ez * gsz) / (rr > 1e-5f ? rr : 1e-5f);
                     float caus = 0.30f * expf(-(d * d) / (0.30f * G_RMAX * 0.30f * G_RMAX)) * clampf(toG, 0, 1);
-                    float f2 = 1.0f - 0.45f * sh + caus;
+                    float f2 = 1.0f - 0.72f * sh + caus;
                     r *= f2; g *= f2; b *= f2;
                 }
                 // 遠くは背景へ溶ける（ホリゾント）。

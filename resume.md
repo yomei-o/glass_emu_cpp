@@ -2,13 +2,17 @@
 
 最終更新: 2026-08-18（初版）
 
+作りは兄弟の [suisou_emu_cpp](https://github.com/yomei-o/suisou_emu_cpp) /
+[hanabi_emu_cpp](https://github.com/yomei-o/hanabi_emu_cpp) と同じ ABI・同じハーネス。
+`assets/` に元画像、`tools/*.cpp` に使い捨ての道具、というのも同じ。
+
 ## いまどうなっているか
 
 グラスに水を注ぐシミュレータ。[umi_emu_cpp](https://github.com/yomei-o/umi_emu_cpp)
 （= [webgpu-ocean](https://github.com/matsuoka-601/webgpu-ocean) を GPU 無しで写経したもの）の続き。
 MLS-MPM ＋ 画面空間の流体レンダリング ＋ **ガラスの SDF レイマーチ**。
 
-合わせにいった写真は `ref_photo.jpg`（768×432）。背景の一致は画素の平均絶対差 **10/255**。
+合わせにいった写真は `assets/ref_photo.jpg`（768×432）。背景の一致は画素の平均絶対差 **10.6/255**。
 
 - GitHub: https://github.com/yomei-o/glass_emu_cpp
 - デモ: https://yomei-o.github.io/glass_emu_cpp/wasmdist/glass_os/
@@ -18,8 +22,16 @@ MLS-MPM ＋ 画面空間の流体レンダリング ＋ **ガラスの SDF レ�
 
 ```sh
 # WASM
-EMSDK=/c/prog/emsdk/emsdk ./build.sh glass_os
-cd wasmdist && python -m http.server 8765     # -> http://localhost:8765/glass_os/
+./build.sh glass_os                            # emsdk は $HOME/emsdk
+cd wasmdist && python3 -m http.server 8765     # -> http://localhost:8765/glass_os/
+
+# ブラウザを開かずに WASM の速度を測る（emsdk 同梱の node を使う）
+export EMSDK=$HOME/emsdk EM_CONFIG=$EMSDK/.emscripten
+export PATH="$EMSDK/upstream/emscripten:$EMSDK/upstream/bin:$PATH"
+em++ -O3 -std=c++17 -msimd128 -I. src/glass_os.cpp -sMODULARIZE=1 -sEXPORT_NAME=createSim \
+  -sENVIRONMENT=node -sALLOW_MEMORY_GROWTH=1 -sEXPORTED_RUNTIME_METHODS=cwrap \
+  -sEXPORTED_FUNCTIONS=_sim_init,_sim_step,_sim_set,_sim_get -o /tmp/wbench/sim.js
+$EMSDK/node/*/bin/node /tmp/wbench/run.js 3 1 260    # lv / RS / frames
 
 # ネイティブ自己テスト（PNG＋毎段の時間。目視確認はこれが速い）
 clang++ -O3 -std=c++17 -I. -o glass_test src/glass_os.cpp
@@ -29,28 +41,26 @@ MODE=6 ./glass_test 1 glass.png               # ガラスだけ（形と背景�
 MODE=4 ./glass_test 200 foam.png              # 泡だけ
 ```
 
-## 写真から数字を取る手順（またやるとき用）
+## 写真と突き合わせる（`tools/refcmp.cpp`）
 
-macOS には PIL が無いので `sips` で BMP に落として素の Python で読む。
+背景をいじったら必ずこれを回す。**平均絶対差の1数字**を見て良し悪しを決める。
 
 ```sh
-sips -s format bmp ref_photo.jpg --out /tmp/ref.bmp
-python3 -c "
-import struct
-d=open('/tmp/ref.bmp','rb').read()
-off=struct.unpack_from('<I',d,10)[0]; W,H=struct.unpack_from('<ii',d,18); bpp=struct.unpack_from('<H',d,28)[0]
-row=(W*bpp//8+3)//4*4; H2=abs(H)
-def px(x,y):
-    yy=(H2-1-y) if H>0 else y      # H>0 なら下から上に入っている
-    o=off+yy*row+x*(bpp//8); return (d[o+2],d[o+1],d[o])
-print(px(384,190))
-"
+clang++ -O2 -std=c++17 -I. tools/refcmp.cpp -o /tmp/refcmp
+MODE=6 ./glass_test 1 /tmp/mine.png           # ガラスだけ（水が邪魔しない）
+/tmp/refcmp assets/ref_photo.jpg /tmp/mine.png /tmp/side.png
 ```
 
-**測るのは必ずガラスの外だけ。** ガラス越しの画素を背景だと思って混ぜると、
-散乱のせいで「広い裾がある」ように見えて、当てはめを間違える（実際に一度間違えた）。
+出るもの: 標本点の比較表と平均絶対差、発光の減り方（横・縦の断面）、上下に並べた比較画像。
+いまの値は **10.6 / 255**。
 
-自分の絵と写真を同じ点で並べる比較は `768→960` なので座標を 1.25 倍する。
+**標本点は必ずガラスの外だけ**にすること。ガラス越しの画素を背景だと思って混ぜると、
+散乱のせいで「広い裾がある」ように見えて当てはめを間違える（実際に一度間違えて、
+正規分布1本で足りるところを2本にしていた）。
+
+> 最初 `sips` で BMP に落として素の Python で読んでいた（このMacに PIL が無いため）。
+> 兄弟プロジェクトが `stb_image.h` と `tools/*.cpp` を持っているのに気づいて、
+> そちらの作法に寄せた。リポジトリの中で再現できるほうが良い。
 
 ## ファイルの地図
 
@@ -58,6 +68,7 @@ print(px(384,190))
 
 | だいたいの位置 | 中身 |
 |---|---|
+| `tools/refcmp.cpp` | 写真との数値比較（これだけ別ビルド） |
 | 冒頭 | 画面サイズ・色の詰め方（G バッファを 8bit に詰めている） |
 | グラスの形 | `prof_Ro/w/Rm/Ri` と `sd_glass`（シェル＋台座＋パント） |
 | 格子・粒子 | `grid`（vx,vy,vz,m の4つ組）、`Par`（64B＋泡で 68B） |
