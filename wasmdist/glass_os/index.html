@@ -68,7 +68,7 @@ const SLIDERS = [
   { id:12, label:"流量 [cc/s]",                min:5,   max:150, step:1,    val:30,   dec:0 },
   { id:18, label:"注ぎ口の速さ [m/s]",          min:0.2, max:3.0, step:0.05, val:0.80, dec:2 },
   { id:19, label:"注ぐ角度 [°]（鉛直から）",     min:-40, max:40,  step:1,    val:15,   dec:0 },
-  { id:15, label:"目標の水位",                 min:0.0, max:0.92,step:0.02, val:0.50, dec:2 },
+  { id:15, label:"目標の水位",                 min:0.0, max:0.92,step:0.02, val:0.20, dec:2 },
   { id:17, label:"泡（気泡の白さ）",            min:0,   max:1.5, step:0.05, val:0.35, dec:2 },
   { id:20, label:"表面張力（1.0 = 実測どおり）",  min:0,   max:5,   step:0.1,  val:1.0,  dec:1 },
   { id:21, label:"注ぎ口の揺れ [mm]",           min:0,   max:12,  step:0.5,  val:0,    dec:1 },
@@ -95,15 +95,15 @@ const LEVELS = [["Rmax 8.5  満杯 1.9万（軽い）","0"],
                 ["Rmax 21   満杯 28.5万（細かい・重い）","4"],
                 ["Rmax 27   満杯 60.7万（かなり重い）","5"],
                 ["Rmax 34   満杯 121万（据え置き機向け）","6"]];
-const RESO = [["高精細（全解像度・既定）","1"],["標準（1/2 解像度・軽い）","2"]];
+const RESO = [["標準（1/2 解像度・既定）","2"],["高精細（全解像度・4倍重い）","1"]];
 const SCENES = [["空のグラスに注ぐ（既定）","0"],["半分入った所から注ぐ","1"],["注がない（静かな水）","2"]];
 // ★1コマ 28ms のうち物理は 5ms しかない（残りは描画）。描画1回に対して物理を
 //   複数回進めると、絵の滑らかさと引き換えに実時間に近づく。既定の 1 回だと約 7 倍スロー。
-const STEPS = [["1x（なめらか）","1"],["2x","2"],["3x","3"],["4x（速い・カクつく）","4"]];
+const STEPS = [["2x（既定）","2"],["1x（なめらか・より遅い）","1"],["3x","3"],["4x（速い・カクつく）","4"]];
 
 const $=id=>document.getElementById(id);
 const cv=$("cv"), ctx=cv.getContext("2d"), panel=$("panel"), statusEl=$("status");
-let M=null, api={}, W=0, H=0, img=null, lastT=0, fpsAvg=0, pourOn=true, nStep=1;
+let M=null, api={}, W=0, H=0, img=null, lastT=0, fpsAvg=0, pourOn=true, nStep=2;
 
 createSim().then(mod=>{
   M=mod;
@@ -156,8 +156,8 @@ function buildPanel(){
     // サブステップは C 側がレベルごとに引き直す（相似則）ので、スライダを読み戻す
     if(subSlider){ const n=api.get(8); subSlider.r.value=n; subSlider.val.textContent=String(n|0); }
   }, "290px");
-  mkSel("解像度", RESO, "1", v=>api.set(14,v), "220px");
-  mkSel("進む速さ（描画1回あたりの物理回数）", STEPS, "1", v=>{ nStep=v; }, "270px");
+  mkSel("解像度", RESO, "2", v=>api.set(14,v), "220px");
+  mkSel("進む速さ（描画1回あたりの物理回数）", STEPS, "2", v=>{ nStep=v; }, "270px");
   mkSel("場面", SCENES, "0", v=>api.action(v), "230px");
   mkSel("表示", MODES.map((t,i)=>[t,String(i)]), "0", v=>api.set(9,v), "150px");
 

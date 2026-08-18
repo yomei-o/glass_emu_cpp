@@ -745,7 +745,7 @@ static float p_spout = 0.80f;    // 注ぎ口の速さ [m/s]
 //   鉛直から 15°。まっすぐ落とすと写真の「斜めに入ってくる縄」にならない。
 static float p_tilt  = 15.0f;    // 注ぐ角度 [°]（鉛直から、画面の右向き）
 static float p_wobble= 0.0f;     // 注ぎ口の揺れ [mm]（既定 0 ＝ 揺らさない）
-static float p_fill  = 0.50f;    // 目標水位（キャビティ高さに対する比）
+static float p_fill  = 0.20f;    // 目標水位（キャビティ高さに対する比）
 static float pourPhase = 0.0f;
 static bool  p_pouring = true;
 
@@ -1459,8 +1459,9 @@ static std::vector<float> fMul, fAdd;      // 3 * RW*RH（fMul = 後ろの透け
 static std::vector<int16_t> fOff;          // 2 * RW*RH（屈折で背景をずらす量。full-res 画素）
 static const float BIG = 1e9f;
 
-static int RS = 1;
-static int RW = FW, RH = FH;
+// ★既定は 1/2 解像度。全解像度は depth/filter/shade が 4 倍になる。
+static int RS = 2;
+static int RW = FW / 2, RH = FH / 2;
 static const int TS = 4;
 static const int TW = FW / TS, THH = FH / TS;
 static inline float rcamF() { return camF / RS; }
