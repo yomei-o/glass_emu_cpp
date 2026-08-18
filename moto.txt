@@ -1,0 +1,3 @@
+https://github.com/yomei-o/umi_emu_cpp
+https://github.com/matsuoka-601/webgpu-ocean/
+https://zenn.dev/sparkle/articles/217cc2bb44fd9e

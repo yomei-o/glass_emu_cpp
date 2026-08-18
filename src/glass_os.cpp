@@ -1,0 +1,1878 @@
+// Glass OS — グラスに水を注ぐシミュレータ (MLS-MPM + レイマーチしたガラス)  (C++ / WASM)
+//
+// umi_emu_cpp (= webgpu-ocean を GPU 無しで写経したもの) の続き。
+// 変えたのは3つだけで、あとは全部そのまま持ってきている。
+//
+//   1) 容れ物が箱ではなく **回転体**。プロファイル r = Ro(y) の樽型タンブラー。
+//      格子の壁も粒子のバネも、軸対称の法線 (nx, -R'(y), nz) で押し返す。
+//   2) 水を **上から注ぐ**。エミッタが毎サブステップだけ粒子を足す。
+//      ゆっくり回る揺れを与えると、自由落下で引き伸ばされて写真の「捻れた縄」になる。
+//   3) **ガラス自体を描く**。粒子の画面空間レンダリングだけだと、水は写っても
+//      容れ物が写らない。ガラスは SDF（回転体のシェル＋角丸の台座）にして
+//      1画素ずつレイマーチし、界面ごとに Snell で曲げて Fresnel で混ぜる。
+//      ★カメラが止まっている間はガラスも背景も動かないので **1回だけ焼いて使い回す**。
+//        毎フレーム掛かるのは流体（粒子）と最後の合成だけ。
+//
+// 描画の骨格は本家 webgpu-ocean のまま（matsuoka-601 の解説記事の5段）:
+//   深度を撒く → 双方向フィルタ → 深度から法線 → 厚み(加算) → Fresnel(Schlick F0=0.02)
+//   ＋ Beer-Lambert ＋ Blinn-Phong。
+//   違うのは「屈折の先」が平らな灰 0.8 ではなく、**焼いたガラス越しの実際の背景**なこと。
+//
+// 参考:
+//   Hu et al. "A Moving Least Squares Material Point Method ..." (SIGGRAPH 2018)
+//   NVIDIA "Screen Space Fluid Rendering for Games" (GDC 2010)
+//   matsuoka-601 / webgpu-ocean, https://zenn.dev/sparkle/articles/217cc2bb44fd9e
+#define OLIVEC_IMPLEMENTATION
+#include "olive.c"
+#include <vector>
+#include <cstdint>
+#include <cmath>
+#include <cstring>
+#include <cstdlib>
+#include <chrono>
+#include <algorithm>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#define KEEP EMSCRIPTEN_KEEPALIVE
+#else
+#define KEEP
+#endif
+
+// ---------------------------------------------------------------- 画面
+// 写真が 16:9 なので合わせる。
+static const int FW = 960, FH = 540;
+
+static inline float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
+static inline uint32_t rgb(int r, int g, int b) {
+    return 0xFF000000u | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+}
+static inline int cl255(float v) { int i = (int)(v + 0.5f); return i < 0 ? 0 : (i > 255 ? 255 : i); }
+
+// 色を 1 画素 4 バイトに詰める。scale は「この値で割って 0..1 にする」。
+// ガラスの G バッファは全画面ぶん持つので、float3 のままだと 3 倍重い。
+// 最後に必ずグレインを足すので、8bit の段差は見えない。
+static inline uint32_t packc(float r, float g, float b, float scale) {
+    float s = 255.0f / scale;
+    return (uint32_t)cl255(clampf(r * s, 0, 255)) | ((uint32_t)cl255(clampf(g * s, 0, 255)) << 8)
+         | ((uint32_t)cl255(clampf(b * s, 0, 255)) << 16);
+}
+static inline void unpackc(uint32_t c, float& r, float& g, float& b, float scale) {
+    const float s = scale / 255.0f;
+    r = (c & 255) * s; g = ((c >> 8) & 255) * s; b = ((c >> 16) & 255) * s;
+}
+static const float ADD_SCALE = 2.0f;    // 反射・鏡面は 1 を超えるので 0..2 で詰める
+
+// ---------------------------------------------------------------- 乱数
+static uint32_t rng = 88675123u;
+static inline float rnd() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return (rng & 0xFFFFFF) / (float)0x1000000; }
+
+// ================================================================ グラスの形
+// ★単位は umi と同じ「格子1マス = 1」。dx = 1。位置も速度も半径も全部マス数。
+//
+// 写真の実測（768x432 の中で）: 外幅 224px / 高さ 362px → h/w = 1.62。
+// 胴が一番太く、口と底はすこし絞れている。口の肉厚 ≈ 6px（= 外半径の 5.4%）。
+// 底は 45px ぶんが中実（= 高さの 12.4%）。それを次の式にした。
+//
+//   Ro(u) = Rmax·(1 − 0.44·s² − 0.62·s⁴),  s = u − 0.52,  u = (y−Y0)/H
+//        u=0 → 0.836   u=0.52 → 1.000   u=1 → 0.866      （写真 0.821 / 1.000 / 0.871）
+//   w(u)  = Wtop·(1 + 1.35·(1−u)³)        口で薄く、底に向かって厚く
+//
+// ガラスの立体は「中面 r = Rm(y) を半径 w(y)/2 で太らせたシェル」＋「角丸の台座」。
+// ★シェルをカプセルとして作ると **縁が勝手にトーラスに丸まる**。写真でいちばん目立つ
+//   「口のふちの明るい線」はこれで出る。平らに切ると出ない。
+static float G_RMAX = 11.0f;     // 最大外半径
+static float G_H    = 36.3f;     // 高さ（テーブル面から口まで）
+static float G_Y0   = 2.0f;      // テーブル面の高さ（格子の下端に壁の帯を残すため 0 ではない）
+static float G_WTOP = 0.6f;      // 口の肉厚
+static float G_FLOOR= 4.9f;      // 中実の台座の厚み（キャビティの床の高さ = G_Y0 + G_FLOOR）
+static float G_CX   = 13.5f, G_CZ = 13.5f;   // 軸の水平位置
+static float G_YS0, G_YS1;       // シェルの中心線の下端・上端
+static float PUNT_R, PUNT_CY;    // パント（底の窪み）＝彫り抜く球
+static float G_INVH = 1.0f / 36.3f;
+
+static inline float prof_Ro(float y) {
+    float u = (y - G_Y0) * G_INVH;
+    u = u < 0 ? 0 : (u > 1 ? 1 : u);
+    float s = u - 0.52f, s2 = s * s;
+    return G_RMAX * (1.0f - 0.44f * s2 - 0.62f * s2 * s2);
+}
+static inline float prof_dRo(float y) {
+    float u = (y - G_Y0) * G_INVH;
+    if (u < 0.0f || u > 1.0f) return 0.0f;
+    float s = u - 0.52f;
+    return G_RMAX * (-0.88f * s - 2.48f * s * s * s) * G_INVH;
+}
+static inline float prof_w(float y) {
+    float u = (y - G_Y0) * G_INVH;
+    u = u < 0 ? 0 : (u > 1 ? 1 : u);
+    float t = 1.0f - u;
+    return G_WTOP * (1.0f + 1.35f * t * t * t);
+}
+static inline float prof_dw(float y) {
+    float u = (y - G_Y0) * G_INVH;
+    if (u < 0.0f || u > 1.0f) return 0.0f;
+    float t = 1.0f - u;
+    return G_WTOP * (-4.05f * t * t) * G_INVH;
+}
+static inline float prof_Rm(float y) { return prof_Ro(y) - 0.5f * prof_w(y); }         // 中面
+static inline float prof_Ri(float y) { return prof_Ro(y) - prof_w(y); }                // 内面
+static inline float prof_dRm(float y) { return prof_dRo(y) - 0.5f * prof_dw(y); }
+static inline float prof_dRi(float y) { return prof_dRo(y) - prof_dw(y); }
+
+static inline float g_rimY()   { return G_Y0 + G_H; }
+static inline float g_floorY() { return G_Y0 + G_FLOOR; }
+
+// ガラス本体の符号付き距離。
+// シェル = 中面カプセル、台座 = (r,y) 平面の角丸長方形を回したもの。滑らかに合体させる。
+static inline float sd_glass(float x, float y, float z) {
+    float dx = x - G_CX, dz = z - G_CZ;
+    float r = sqrtf(dx * dx + dz * dz);
+    float ds;
+    if (y < G_YS0) {                                  // 下の端（台座の中に埋まる）
+        float a = r - prof_Rm(G_YS0), b = y - G_YS0;
+        ds = sqrtf(a * a + b * b) - 0.5f * prof_w(G_YS0);
+    } else if (y > G_YS1) {                           // 口のふち（= トーラス）
+        float a = r - prof_Rm(G_YS1), b = y - G_YS1;
+        ds = sqrtf(a * a + b * b) - 0.5f * prof_w(G_YS1);
+    } else {                                          // 側面。傾きぶん距離を補正する
+        float g = prof_dRm(y);
+        ds = fabsf(r - prof_Rm(y)) / sqrtf(1.0f + g * g) - 0.5f * prof_w(y);
+    }
+    const float rc = 0.06f * G_RMAX;                  // 台座の角丸
+    float hb = 0.5f * G_FLOOR, cyb = G_Y0 + hb;
+    float qx = r - (prof_Ro(y) - rc);
+    float qy = fabsf(y - cyb) - (hb - rc);
+    float mx = qx > 0 ? qx : 0, my = qy > 0 ? qy : 0;
+    float db = sqrtf(mx * mx + my * my) + fminf(fmaxf(qx, qy), 0.0f) - rc;
+    // ★パント（底の窪み）。ここが無いと台座がただの透明な円盤になって、
+    //   逆光がまっすぐ抜けて **底が明るく光ってしまう**。写真の底は逆で、
+    //   中央が暗く (43,50,78)、下の縁だけが明るい (133,147,156)。
+    //   窪みがあると中央を通る光は2回大きく曲げられて、暗い台のほうへ逃げる。
+    //   グラスが接地しているのも縁だけ。実物どおり球の一部を彫り抜く。
+    {
+        float ay = y - PUNT_CY;
+        float dsph = sqrtf(r * r + ay * ay) - PUNT_R;   // 負 = 窪みの中
+        const float k2 = 0.045f * G_RMAX;
+        float h2 = k2 - fabsf(db + dsph); h2 = h2 > 0 ? h2 / k2 : 0;
+        db = fmaxf(db, -dsph) + h2 * h2 * k2 * 0.25f;
+    }
+    const float k = 0.12f * G_RMAX;                   // 側面と台座のつなぎ目の丸み
+    float h = k - fabsf(ds - db); h = h > 0 ? h / k : 0;
+    return fminf(ds, db) - h * h * k * 0.25f;
+}
+static inline void sd_normal(float x, float y, float z, float& nx, float& ny, float& nz) {
+    const float e = 0.003f * G_RMAX;
+    nx = sd_glass(x + e, y, z) - sd_glass(x - e, y, z);
+    ny = sd_glass(x, y + e, z) - sd_glass(x, y - e, z);
+    nz = sd_glass(x, y, z + e) - sd_glass(x, y, z - e);
+    float l = sqrtf(nx * nx + ny * ny + nz * nz);
+    if (l < 1e-12f) { nx = 0; ny = 1; nz = 0; } else { nx /= l; ny /= l; nz /= l; }
+}
+// キャビティ（中の空洞）の中か
+static inline bool cav_inside(float x, float y, float z) {
+    if (y <= g_floorY() || y >= g_rimY()) return false;
+    float dx = x - G_CX, dz = z - G_CZ;
+    return dx * dx + dz * dz < prof_Ri(y) * prof_Ri(y);
+}
+
+// ---------------------------------------------------------------- 格子
+static int GX = 27, GY = 48, GZ = 27;
+static std::vector<float> grid;
+static inline int gidx(int i, int j, int k) { return ((k * GY + j) * GX + i) * 4; }
+
+// 壁の LUT。updateGrid は格子行 j ごとに同じ半径を使うので、毎回プロファイルを
+// 評価せずに引く。傾き（法線の y 成分）も一緒に持つ。
+static std::vector<float> RinJ, RoutJ, RinSlopeJ, RoutSlopeJ;
+static void build_wall_lut() {
+    RinJ.assign(GY, 1e9f); RoutJ.assign(GY, -1e9f);
+    RinSlopeJ.assign(GY, 0.0f); RoutSlopeJ.assign(GY, 0.0f);
+    for (int j = 0; j < GY; ++j) {
+        float y = j + 0.5f;
+        if (y >= g_rimY()) continue;                  // 口より上は壁が無い
+        RinJ[j]  = prof_Ri(y);  RinSlopeJ[j]  = prof_dRi(y);
+        RoutJ[j] = prof_Ro(y);  RoutSlopeJ[j] = prof_dRo(y);
+    }
+}
+
+// ---------------------------------------------------------------- 粒子
+// umi は 64B ちょうどだったが、泡（気泡を巻き込んだ量）を1つ足した。
+// 粒子は順番に舐めるだけなので 4B 増えても帯域が 6% 増えるだけ。
+struct Par {
+    float x, y, z;
+    float vx, vy, vz;
+    float C[9];
+    float dens;
+    float foam;
+};
+static std::vector<Par> pars;
+
+// ---------------------------------------------------------------- 物性（本家のまま）
+static float STIFFNESS = 3.0f;
+static float REST_DENS = 4.0f;
+static float DYN_VISC  = 0.1f;
+static float DT        = 0.20f;
+static float GRAV      = 0.3f;
+static int   SUBSTEP   = 2;
+static const float SPACING = 0.65f;
+
+// レベル = グラスの大きさ（＝解像度）。満杯の粒子数は π·Ri²·(H−床) ·4 で決まる。
+// レベル = グラスの外半径（マス）。格子は全部これに比例する。
+// ★「細かさ」はこれで決まる。注ぐ水の縄は半径 0.105·Rmax なので、
+//   lv2 だと直径 2.8 マスしかない。糸や雫を出すには 5〜7 マス要る（= lv5〜6）。
+static const float LV_RMAX[7] = { 8.5f, 11.0f, 13.5f, 16.5f, 21.0f, 27.0f, 34.0f };
+static int p_level = 3;
+static int maxN = 60000;
+
+// ================================================================ 粒子の並べ替え（umi のまま）
+static std::vector<Par> parsTmp;
+static std::vector<int> cellCount;
+static void sort_particles() {
+    const size_t N = pars.size();
+    if (!N) return;
+    const int NC = GX * GY * GZ;
+    cellCount.assign(NC + 1, 0);
+    auto cellOf = [&](const Par& q) {
+        int i = (int)q.x, j = (int)q.y, k = (int)q.z;
+        i = i < 0 ? 0 : (i >= GX ? GX - 1 : i);
+        j = j < 0 ? 0 : (j >= GY ? GY - 1 : j);
+        k = k < 0 ? 0 : (k >= GZ ? GZ - 1 : k);
+        return (k * GY + j) * GX + i;
+    };
+    for (size_t p = 0; p < N; ++p) cellCount[cellOf(pars[p]) + 1]++;
+    for (int c = 0; c < NC; ++c) cellCount[c + 1] += cellCount[c];
+    parsTmp.resize(N);
+    for (size_t p = 0; p < N; ++p) parsTmp[cellCount[cellOf(pars[p])]++] = pars[p];
+    pars.swap(parsTmp);
+}
+
+// ================================================================ MLS-MPM
+typedef float v4  __attribute__((vector_size(16)));
+typedef float v4u __attribute__((vector_size(16), aligned(4)));
+static inline v4 splat(float a) { return (v4){ a, a, a, a }; }
+
+static inline void bspline(float p, int& c, float w[3], float& d) {
+    c = (int)floorf(p);
+    d = p - (c + 0.5f);
+    w[0] = 0.5f * (0.5f - d) * (0.5f - d);
+    w[1] = 0.75f - d * d;
+    w[2] = 0.5f * (0.5f + d) * (0.5f + d);
+}
+
+static void step_once() {
+    const size_t N = pars.size();
+    std::fill(grid.begin(), grid.end(), 0.0f);
+
+    // ---- P2G 1: 質量と運動量（APIC）----
+    for (size_t p = 0; p < N; ++p) {
+        Par& q = pars[p];
+        int ci, cj, ck; float wx[3], wy[3], wz[3], dx_, dy_, dz_;
+        bspline(q.x, ci, wx, dx_); bspline(q.y, cj, wy, dy_); bspline(q.z, ck, wz, dz_);
+        if (ci < 1 || cj < 1 || ck < 1 || ci > GX - 2 || cj > GY - 2 || ck > GZ - 2) continue;
+        const float* C = q.C;
+        const v4 vp = (v4){ q.vx, q.vy, q.vz, 1.0f };
+        const v4 cx = (v4){ C[0], C[3], C[6], 0.0f };
+        const v4 cy = (v4){ C[1], C[4], C[7], 0.0f };
+        const v4 cz = (v4){ C[2], C[5], C[8], 0.0f };
+        v4 cxd[3];
+        for (int gx = 0; gx < 3; ++gx) cxd[gx] = cx * splat((float)(gx - 1) - dx_);
+        for (int gz = 0; gz < 3; ++gz) {
+            v4 acc_z = cz * splat((float)(gz - 1) - dz_);
+            for (int gy = 0; gy < 3; ++gy) {
+                v4 base = vp + acc_z + cy * splat((float)(gy - 1) - dy_);
+                float wyz = wy[gy] * wz[gz];
+                v4u* g = (v4u*)&grid[gidx(ci - 1, cj - 1 + gy, ck - 1 + gz)];
+                g[0] = (v4)g[0] + splat(wx[0] * wyz) * (base + cxd[0]);
+                g[1] = (v4)g[1] + splat(wx[1] * wyz) * (base + cxd[1]);
+                g[2] = (v4)g[2] + splat(wx[2] * wyz) * (base + cxd[2]);
+            }
+        }
+    }
+
+    // ---- P2G 2: 密度 → Tait（負圧は捨てる）→ 応力 ----
+    for (size_t p = 0; p < N; ++p) {
+        Par& q = pars[p];
+        int ci, cj, ck; float wx[3], wy[3], wz[3], dx_, dy_, dz_;
+        bspline(q.x, ci, wx, dx_); bspline(q.y, cj, wy, dy_); bspline(q.z, ck, wz, dz_);
+        if (ci < 1 || cj < 1 || ck < 1 || ci > GX - 2 || cj > GY - 2 || ck > GZ - 2) continue;
+
+        float dens = 0.0f;
+        for (int gz = 0; gz < 3; ++gz)
+            for (int gy = 0; gy < 3; ++gy) {
+                float wyz = wy[gy] * wz[gz];
+                const float* g = &grid[gidx(ci - 1, cj - 1 + gy, ck - 1 + gz)];
+                dens += wyz * (wx[0] * g[3] + wx[1] * g[7] + wx[2] * g[11]);
+            }
+        q.dens = dens;
+        if (dens <= 1e-6f) continue;
+
+        float volume = 1.0f / dens;
+        float r = dens / REST_DENS, r2 = r * r;
+        float press = STIFFNESS * (r2 * r2 * r - 1.0f);
+        if (press < 0.0f) press = 0.0f;
+
+        const float* C = q.C;
+        float s00 = -press + DYN_VISC * (C[0] + C[0]);
+        float s11 = -press + DYN_VISC * (C[4] + C[4]);
+        float s22 = -press + DYN_VISC * (C[8] + C[8]);
+        float s01 = DYN_VISC * (C[1] + C[3]);
+        float s02 = DYN_VISC * (C[2] + C[6]);
+        float s12 = DYN_VISC * (C[5] + C[7]);
+
+        float f = -volume * 4.0f * DT;
+        const v4 tx = (v4){ f * s00, f * s01, f * s02, 0.0f };
+        const v4 ty = (v4){ f * s01, f * s11, f * s12, 0.0f };
+        const v4 tz = (v4){ f * s02, f * s12, f * s22, 0.0f };
+        v4 txd[3];
+        for (int gx = 0; gx < 3; ++gx) txd[gx] = tx * splat((float)(gx - 1) - dx_);
+        for (int gz = 0; gz < 3; ++gz) {
+            v4 acc_z = tz * splat((float)(gz - 1) - dz_);
+            for (int gy = 0; gy < 3; ++gy) {
+                v4 base = acc_z + ty * splat((float)(gy - 1) - dy_);
+                float wyz = wy[gy] * wz[gz];
+                v4u* g = (v4u*)&grid[gidx(ci - 1, cj - 1 + gy, ck - 1 + gz)];
+                g[0] = (v4)g[0] + splat(wx[0] * wyz) * (base + txd[0]);
+                g[1] = (v4)g[1] + splat(wx[1] * wyz) * (base + txd[1]);
+                g[2] = (v4)g[2] + splat(wx[2] * wyz) * (base + txd[2]);
+            }
+        }
+    }
+
+    // ---- updateGrid: v /= m、重力、そして **回転体の壁** ----
+    // ★umi は箱だったので「i が端なら vx = 0」で済んだ。グラスは軸対称なので、
+    //   壁の外向き法線 n = normalize(nx, −R'(y), nz) を作って、そこへ向かう成分だけ落とす。
+    //   落とすのは「向かう向き」だけ（分離は許す）。全部落とすと水がガラスに貼り付く。
+    const float gdt = GRAV * DT;
+    const float rimY = g_rimY(), floorY = g_floorY();
+    const float RinFloor = prof_Ri(floorY + 0.01f);
+    for (int k = 0; k < GZ; ++k) {
+        float zc = k + 0.5f - G_CZ;
+        for (int j = 0; j < GY; ++j) {
+            float yc = j + 0.5f;
+            float Ri = RinJ[j], Ro = RoutJ[j];
+            float Rmid = (Ri < 1e8f) ? 0.5f * (Ri + Ro) : -1.0f;
+            // ★帯は **半マス** だけ。ここを ±1.6 マスにしていたら、水が床からも
+            //   側壁からも 1.6 マス浮いて、グラスの内側に隙間ができていた
+            //   （水位の判定が 0% のままだったのもこれが原因）。
+            //   二次Bスプラインなら、粒子が触るのは自分のセルの ±1 節点。
+            //   壁の外側の節点を1層だけ止めれば貫通しない。
+            float lo = (Ri < 1e8f) ? (Ri - 0.5f) : 1e9f;
+            float hi = (Ri < 1e8f) ? (Ro + 0.5f) : -1e9f;
+            float lo2 = lo > 0 ? lo * lo : 0.0f, hi2 = hi > 0 ? hi * hi : 0.0f;
+            bool nearFloor = (yc < floorY);
+            bool botBand = (j < 2);
+            bool topBand = (j > GY - 3);
+            float* g = &grid[gidx(0, j, k)];
+            for (int i = 0; i < GX; ++i, g += 4) {
+                float m = g[3];
+                if (m <= 0.0f) { g[0] = g[1] = g[2] = 0.0f; continue; }
+                float inv = 1.0f / m;
+                float vx = g[0] * inv, vy = g[1] * inv - gdt, vz = g[2] * inv;
+
+                // 格子の外周（安全網。ここを抜けると配列外になる）
+                if (i < 2 || i > GX - 3) vx = 0.0f;
+                if (k < 2 || k > GZ - 3) vz = 0.0f;
+                if (botBand && vy < 0.0f) vy = 0.0f;      // テーブル
+                if (topBand && vy > 0.0f) vy = 0.0f;
+
+                if (Rmid > 0.0f) {
+                    float xc = i + 0.5f - G_CX;
+                    float rr = xc * xc + zc * zc;
+                    if (rr > lo2 && rr < hi2) {
+                        float r = sqrtf(rr);
+                        if (r > 1e-5f) {
+                            float ux = xc / r, uz = zc / r;
+                            float nx, ny, nz;
+                            if (r < Rmid) { nx =  ux; ny = -RinSlopeJ[j];  nz =  uz; }   // 内壁 → 壁は外側
+                            else          { nx = -ux; ny =  RoutSlopeJ[j]; nz = -uz; }   // 外壁 → 壁は内側
+                            float nl = 1.0f / sqrtf(nx * nx + ny * ny + nz * nz);
+                            nx *= nl; ny *= nl; nz *= nl;
+                            float d = vx * nx + vy * ny + vz * nz;
+                            if (d > 0.0f) { vx -= d * nx; vy -= d * ny; vz -= d * nz; }
+                        }
+                    }
+                    // キャビティの床
+                    if (nearFloor && rr < RinFloor * RinFloor && vy < 0.0f) vy = 0.0f;
+                }
+                g[0] = vx; g[1] = vy; g[2] = vz;
+            }
+        }
+    }
+
+    // ---- G2P: 速度と C を集め直し、位置を進め、壁のバネ ----
+    const float ws = 0.3f, kk = 3.0f;
+    for (size_t p = 0; p < N; ++p) {
+        Par& q = pars[p];
+        int ci, cj, ck; float wx[3], wy[3], wz[3], dx_, dy_, dz_;
+        bspline(q.x, ci, wx, dx_); bspline(q.y, cj, wy, dy_); bspline(q.z, ck, wz, dz_);
+        if (ci < 1 || cj < 1 || ck < 1 || ci > GX - 2 || cj > GY - 2 || ck > GZ - 2) continue;
+
+        v4 vs = splat(0.0f), bx = splat(0.0f), by = splat(0.0f), bz = splat(0.0f);
+        v4 dxs[3];
+        for (int gx = 0; gx < 3; ++gx) dxs[gx] = splat((float)(gx - 1) - dx_);
+        for (int gz = 0; gz < 3; ++gz) {
+            v4 dzs = splat((float)(gz - 1) - dz_);
+            for (int gy = 0; gy < 3; ++gy) {
+                v4 dys = splat((float)(gy - 1) - dy_);
+                float wyz = wy[gy] * wz[gz];
+                const v4u* g = (const v4u*)&grid[gidx(ci - 1, cj - 1 + gy, ck - 1 + gz)];
+                for (int gx = 0; gx < 3; ++gx) {
+                    v4 vw = splat(wx[gx] * wyz) * (v4)g[gx];
+                    vs += vw;
+                    bx += vw * dxs[gx]; by += vw * dys; bz += vw * dzs;
+                }
+            }
+        }
+        q.vx = vs[0]; q.vy = vs[1]; q.vz = vs[2];
+        q.C[0] = 4 * bx[0]; q.C[1] = 4 * by[0]; q.C[2] = 4 * bz[0];
+        q.C[3] = 4 * bx[1]; q.C[4] = 4 * by[1]; q.C[5] = 4 * bz[1];
+        q.C[6] = 4 * bx[2]; q.C[7] = 4 * by[2]; q.C[8] = 4 * bz[2];
+
+        // ★どちら側の壁で押し返すかは **動かす前の位置** で決める。
+        //   中の水は内側へ、こぼれた雫は外側へ。中面 Rm を境にする。
+        float ox = q.x - G_CX, oz = q.z - G_CZ;
+        float r0 = sqrtf(ox * ox + oz * oz);
+        float yq = q.y < rimY ? q.y : rimY;
+        bool inside = (r0 < prof_Rm(yq));
+
+        q.x += DT * q.vx; q.y += DT * q.vy; q.z += DT * q.vz;
+        q.x = clampf(q.x, 1.0f, GX - 2.0f);
+        q.y = clampf(q.y, 1.0f, GY - 2.0f);
+        q.z = clampf(q.z, 1.0f, GZ - 2.0f);
+
+        // 壁のバネ。umi と同じく **次の位置を予測して** 押し返す。
+        float xn = q.x + q.vx * DT * kk, yn = q.y + q.vy * DT * kk, zn = q.z + q.vz * DT * kk;
+        float ax = xn - G_CX, az = zn - G_CZ;
+        float rn = sqrtf(ax * ax + az * az);
+        float ux = rn > 1e-5f ? ax / rn : 0.0f, uz = rn > 1e-5f ? az / rn : 0.0f;
+        if (inside) {
+            if (yn < rimY) {
+                float lim = prof_Ri(yn < g_floorY() ? g_floorY() : yn) - 0.55f;
+                if (rn > lim) { float a = ws * (lim - rn); q.vx += a * ux; q.vz += a * uz; }
+            }
+            if (yn < floorY + 0.55f) q.vy += ws * (floorY + 0.55f - yn);
+            // 位置のハードクランプ（すり抜け止め）
+            if (q.y < floorY + 0.30f) q.y = floorY + 0.30f;
+            if (q.y < rimY) {
+                float lim = prof_Ri(q.y) - 0.30f;
+                float bx2 = q.x - G_CX, bz2 = q.z - G_CZ;
+                float rr = sqrtf(bx2 * bx2 + bz2 * bz2);
+                if (rr > lim && rr > 1e-5f) { float s = lim / rr; q.x = G_CX + bx2 * s; q.z = G_CZ + bz2 * s; }
+            }
+        } else {
+            if (yn < rimY) {
+                float lim = prof_Ro(yn) + 0.55f;
+                if (rn < lim) { float a = ws * (lim - rn); q.vx += a * ux; q.vz += a * uz; }
+            }
+            if (yn < G_Y0 + 0.55f) q.vy += ws * (G_Y0 + 0.55f - yn);
+            if (q.y < G_Y0 + 0.30f) q.y = G_Y0 + 0.30f;
+            if (q.y < rimY) {
+                float lim = prof_Ro(q.y) + 0.30f;
+                float bx2 = q.x - G_CX, bz2 = q.z - G_CZ;
+                float rr = sqrtf(bx2 * bx2 + bz2 * bz2);
+                if (rr < lim) { float s = lim / (rr > 1e-5f ? rr : 1e-5f); q.x = G_CX + bx2 * s; q.z = G_CZ + bz2 * s; }
+            }
+        }
+
+        // ---- 泡 ----
+        // 気泡を巻き込んだ水は白く散乱する。生まれるのは一瞬、消えるのはゆっくり。
+        //
+        // ★判定に「速さ」を使うと **落下中の水流まで真っ白になる**。落ちているだけの水は
+        //   泡立たない。速いかどうかではなく、**まわりとちぎれているか** が効く。
+        //   APIC の C（速度勾配）がそのまま使える。自由落下では C ≈ 0、
+        //   着水して潰れる所では C が跳ね上がる。密度の薄さと掛け合わせる。
+        float shear = 0.0f;
+        for (int i = 0; i < 9; ++i) shear += q.C[i] * q.C[i];
+        shear = sqrtf(shear);
+        float gen = clampf((2.90f - q.dens) * (1.0f / 1.90f), 0, 1)
+                  * clampf((shear - 0.9f) * (1.0f / 2.2f), 0, 1);
+        q.foam *= 0.972f;
+        if (gen > q.foam) q.foam = gen;
+    }
+}
+
+// ================================================================ 注ぐ
+static float p_pour = 1.0f;      // 勢いの倍率
+static float p_fill = 0.55f;     // 目標水位（キャビティ高さに対する比）
+static float POUR_V = 6.0f;      // 出口の速度
+static float pourPhase = 0.0f;
+static bool  p_pouring = true;
+
+static float waterLevel = 0.0f;  // 表示用（0..1）
+
+// キャビティの体積（床から y まで）。水位の逆引きにも使う。
+static float cav_volume_to(float y) {
+    const int NS = 96;
+    float y0 = g_floorY(), y1 = y < g_rimY() ? y : g_rimY();
+    if (y1 <= y0) return 0.0f;
+    float h = (y1 - y0) / NS, v = 0.0f;
+    for (int i = 0; i < NS; ++i) {
+        float yy = y0 + (i + 0.5f) * h;
+        float R = prof_Ri(yy);
+        v += 3.14159265f * R * R * h;
+    }
+    return v;
+}
+
+static void emit_pour(float dtSub) {
+    if (!p_pouring) return;
+    if (waterLevel >= p_fill) return;
+    if ((int)pars.size() >= maxN) return;
+
+    // ★ここは **相似則** で書く。レベルを上げると長さが全部 s 倍になるが、
+    //   重力は変わらないので、速度は √s 倍・時間は √s 倍でないと同じ絵にならない
+    //   （Froude 数を揃える）。最初これを忘れて注ぐ速さだけ固定にしていたら、
+    //   細かいレベルほど **横速度が相対的に大きくなって縄が噴霧に散った**。
+    //   基準は lv2（Rmax = 13.5）。
+    const float T   = sqrtf(G_RMAX / 13.5f);         // 時間・速度のスケール
+    const float v0  = POUR_V * T * sqrtf(p_pour);    // 出口の速さ
+    const float r0  = 0.105f * G_RMAX * sqrtf(p_pour);
+    const float rateW = 1.25f / T;                   // 揺れの角速度
+    const float wob = 0.14f * v0 / rateW;            // 横速度が v0 の 14% になる振幅
+
+    float a1 = pourPhase * rateW, a2 = pourPhase * (0.63f * rateW);
+    float ox = wob * (sinf(a1) + 0.42f * sinf(a2 * 2.7f));
+    float oz = wob * (cosf(a1 * 1.13f) + 0.42f * cosf(a2 * 2.1f));
+    float vox = wob * rateW * cosf(a1);
+    float voz = -wob * rateW * 1.13f * sinf(a1 * 1.13f);
+
+    float rate = REST_DENS * 3.14159265f * r0 * r0 * v0 * dtSub;
+    static float carry = 0.0f;
+    carry += rate;
+    int n = (int)carry; carry -= n;
+
+    float ey = GY - 2.5f;
+    // 出口の渦。縁での接線速度が v0 の 10% になるようにする（これも相似則）。
+    const float swirl = 0.10f * v0 / r0;
+    for (int i = 0; i < n && (int)pars.size() < maxN; ++i) {
+        float th = 6.2831853f * rnd();
+        float rr = r0 * sqrtf(rnd());
+        float sx = rr * cosf(th), sz = rr * sinf(th);
+        Par q{};
+        q.x = G_CX + ox + sx;
+        q.z = G_CZ + oz + sz;
+        q.y = ey - rnd() * v0 * dtSub;               // サブステップの中で連続に出す
+        q.vx = vox - swirl * sz + 0.12f * (rnd() - 0.5f);
+        q.vz = voz + swirl * sx + 0.12f * (rnd() - 0.5f);
+        q.vy = -v0 * (0.94f + 0.12f * rnd());
+        pars.push_back(q);
+    }
+    pourPhase += dtSub;
+}
+
+// こぼれてテーブルに落ちた粒子を回収する（そのままだと水たまりが育ち続ける）。
+static void reap() {
+    size_t w = 0;
+    for (size_t i = 0; i < pars.size(); ++i) {
+        const Par& q = pars[i];
+        bool dead = false;
+        if (q.y < G_Y0 + 1.2f) {
+            float dx = q.x - G_CX, dz = q.z - G_CZ;
+            if (dx * dx + dz * dz > prof_Ro(G_Y0) * prof_Ro(G_Y0)) {
+                float sp = q.vx * q.vx + q.vy * q.vy + q.vz * q.vz;
+                if (sp < 0.35f) dead = true;         // 落ち着いた雫だけ消す
+            }
+        }
+        if (q.y > GY - 2.5f && q.vy > 0.0f) dead = true;
+        if (!dead) { if (w != i) pars[w] = pars[i]; ++w; }
+    }
+    pars.resize(w);
+}
+
+// ★水位は「粒子数 ÷ rest 密度」では測れない。
+//   本家の物性（剛性 3・重力 0.3）だと水はかなり圧縮する。グラスの底では
+//   静水圧 p = ρgh ≈ 25 で、Tait を逆に解くと ρ ≈ 6.2（rest の 1.55 倍）。
+//   海の浅い箱では効かないが、縦に長いグラスでは水位が 2〜3 割ずれる。
+//   だから **実際の粒子の高さのヒストグラム** から測る（上位 2% を水面とする）。
+static void update_volume() {
+    const size_t N = pars.size();
+    if (!N) { waterLevel = 0.0f; return; }
+    // 段の高さは 1 マス。細かく切りすぎると、床から 0.3 マス浮かせている
+    // ハードクランプのせいで **一番下の段だけスカスカに見えて水位 0 になる**。
+    const float y0 = g_floorY(), y1 = g_rimY();
+    const int NB = (int)(y1 - y0) < 200 ? (int)(y1 - y0) : 200;
+    if (NB < 2) { waterLevel = 0.0f; return; }
+    static int hist[200];
+    const float inv = NB / (y1 - y0);
+    memset(hist, 0, sizeof(int) * NB);
+    int inCav = 0;
+    for (size_t i = 0; i < N; ++i) {
+        float y = pars[i].y;
+        if (y < y0 || y >= y1) continue;
+        int b = (int)((y - y0) * inv);
+        if (b < 0) b = 0; if (b >= NB) b = NB - 1;
+        hist[b]++; inCav++;
+    }
+    if (!inCav) { waterLevel = 0.0f; return; }
+    // ★「上位◯%」で切ると **落ちてくる水流** を水面と勘違いする（縄はキャビティの
+    //   てっぺんまで届いているので、いきなり満杯と出る）。
+    //   そうではなく、各段の断面がどれだけ埋まっているかを見て、下から連続して
+    //   埋まっている一番上の段を水面とする。
+    const float bh = (y1 - y0) / NB;
+    int top = 0;
+    for (int b = 0; b < NB; ++b) {
+        float yy = y0 + (b + 0.5f) * bh;
+        float R = prof_Ri(yy);
+        float cap = 3.14159265f * R * R * bh * REST_DENS;
+        if (cap < 1.0f) continue;
+        if (hist[b] < cap * 0.35f) break;
+        top = b + 1;
+    }
+    waterLevel = top / (float)NB;
+}
+
+// ================================================================ カメラ
+// 写真はほぼ真横・望遠。fov 20°、距離はグラス高さの 3.38 倍にすると
+// 画面高の 84% をグラスが占める（写真は 83.8%）。俯角は口の楕円の潰れ具合から 9°。
+static const float TAN_HALF_FOV = 0.176327f;                 // tan(10°)
+static const float camF = (FH * 0.5f) / TAN_HALF_FOV;
+static float camAz = 135.0f * 0.0174532925f;
+static float camEl = 9.0f * 0.0174532925f;
+static float camR  = 122.7f;
+static float camX, camY, camZ, cyaw, syaw, cpit, spit;
+static float tgtX, tgtY, tgtZ;
+static float gsx, gsz;                                       // 発光の方位（単位ベクトル）
+
+static float BK_R    = 44.0f;                                // 背景シリンダの半径
+static float GLOW_Y  = 22.0f;
+static float GLOW_ISX = 0.0f, GLOW_ISY = 0.0f;
+
+static void setup_camera() {
+    tgtX = G_CX; tgtY = G_Y0 + G_H * 0.5f; tgtZ = G_CZ;
+    camX = tgtX + camR * cosf(camEl) * sinf(camAz);
+    camY = tgtY + camR * sinf(camEl);
+    camZ = tgtZ - camR * cosf(camEl) * cosf(camAz);
+    float yaw = -camAz;
+    cyaw = cosf(yaw); syaw = sinf(yaw);
+    cpit = cosf(camEl); spit = sinf(camEl);
+    // 発光はいつもカメラの真後ろ（逆光）。方位を回しても写真の光り方が保たれる。
+    gsx = -sinf(camAz); gsz = cosf(camAz);
+}
+
+static inline bool project(float x, float y, float z, float& sx, float& sy, float& depth) {
+    float dx = x - camX, dy = y - camY, dz = z - camZ;
+    float cx = cyaw * dx - syaw * dz;
+    float cz = syaw * dx + cyaw * dz;
+    float cy2 = cpit * dy + spit * cz;
+    float cz2 = -spit * dy + cpit * cz;
+    if (cz2 < 0.5f) return false;
+    float inv = camF / cz2;
+    sx = FW * 0.5f + cx * inv;
+    sy = FH * 0.5f - cy2 * inv;
+    depth = cz2;
+    return true;
+}
+static inline float view_depth(float x, float y, float z) {
+    float dx = x - camX, dy = y - camY, dz = z - camZ;
+    float cz = syaw * dx + cyaw * dz;
+    return -spit * dy + cpit * cz;
+}
+// full-res 画素 → ワールド方向
+static inline void ray_full(float sx, float sy, float& dx, float& dy, float& dz) {
+    float a = (sx - FW * 0.5f) / camF;
+    float b = -(sy - FH * 0.5f) / camF;
+    float c = 1.0f;
+    float wy = cpit * b - spit * c;
+    float cz = spit * b + cpit * c;
+    float wx = cyaw * a + syaw * cz;
+    float wz = -syaw * a + cyaw * cz;
+    float n = 1.0f / sqrtf(wx * wx + wy * wy + wz * wz);
+    dx = wx * n; dy = wy * n; dz = wz * n;
+}
+
+// ================================================================ 背景（手続き）
+// 写真は「暗い青紫の背景 ＋ グラスの真後ろの大きなソフトボックス ＋ 紫がかった台」。
+// 逆光なので、グラスの輪郭が光り、水は暗く落ちる。
+// 背景は軸まわりの大きなシリンダにして、発光をカメラの真後ろに置いた。
+// こうすると方位を回しても常に逆光のままになる。
+//
+// ★色は写真から直に測った。BMP に落として画素を読んだ値がこれ:
+//     四隅（上）  (0,27,44)〜(10,41,61)   暗い青緑。R がほとんど無い
+//     発光の芯    (247,255,255)           **白飛びしている**
+//     グラスの外すぐ横 (247,255,255)      → 芯は 1.0 を超えていないと縁が光らない
+//     台          (63,68,106)             こちらは紫。R<G<B
+//     水・飛沫    (37,42,64)              逆光なので **水は暗い**
+//   なので地色は「上＝暗い青緑／下＝紫」、発光は 1 を超える値を置いてクランプさせる。
+// ★写真の背景を **ガラスの外側だけ** で測り直すと、等方な正規分布1つできれいに合う。
+//   （最初は「芯＋広い裾」の2山だと思ったが、それは *ガラス越しの画素* を
+//     背景だと思って混ぜていたせいだった。ガラスは光を散らすので裾があるように見える。）
+//
+//   横（y=150、グラスの外だけ）  d=160→0.77  220→0.57  280→0.41  340→0.28
+//   縦（x=200、グラスの左）      d=187→0.79  255→0.58  269→0.48
+//   どちらも base + A·exp(−(d/σ)²)、**σ ≈ 280px（写真 768 幅）** の1本で乗る。
+//   960 幅に直すと 350px。背景シリンダまでの距離を掛けてワールドの σ にする。
+static const float BD_LO[3]   = { 0.030f, 0.085f, 0.145f };   // 低いところの地色
+static const float BD_HI[3]   = { 0.015f, 0.068f, 0.128f };   // 高いところの地色（四隅）
+static const float GLOW_A[3]  = { 1.090f, 1.220f, 1.250f };   // 芯の振幅。★合計 1 を超える＝白く飛ぶ
+static const float TBL_C[3]   = { 0.300f, 0.310f, 0.480f };   // 台の地色（紫）
+
+static void backdrop_color(float hx, float hy, float hz, float blur, float& r, float& g, float& b) {
+    // ★床より下は無い（ホリゾントは床から立ち上がる）。ここを切らないと、
+    //   水平に近い **下向き** の光線が「床のはるか下」の色を拾って、画面の下半分が
+    //   不自然に暗くなる。写真の下半分は明るい（背景がそのまま続いている）。
+    if (hy < G_Y0) hy = G_Y0;
+    float u = clampf((hy - G_Y0) / (G_H * 1.5f), 0.0f, 1.0f);
+    u = u * u * (3.0f - 2.0f * u);
+    float br = BD_LO[0] + (BD_HI[0] - BD_LO[0]) * u;
+    float bg = BD_LO[1] + (BD_HI[1] - BD_LO[1]) * u;
+    float bb = BD_LO[2] + (BD_HI[2] - BD_LO[2]) * u;
+    // 発光の中心（シリンダ上の1点）からの弦の長さで測る
+    float px_ = G_CX + gsx * BK_R, pz_ = G_CZ + gsz * BK_R;
+    float dx = hx - px_, dz = hz - pz_, dy = hy - GLOW_Y;
+    float isx = GLOW_ISX / (1.0f + blur), isy = GLOW_ISY / (1.0f + blur);
+    float e = (dx * dx + dz * dz) * isx + dy * dy * isy;
+    float g1 = expf(-e);
+    r = br + GLOW_A[0] * g1;
+    g = bg + GLOW_A[1] * g1;
+    b = bb + GLOW_A[2] * g1;
+}
+
+// 光線を背景シリンダまで延ばして色を拾う。★床の遠方フェード先もこれにする。
+// そうしないと **水平線の上下で色が飛ぶ**（上はシリンダの高い所、下は床＝低い所の色になる）。
+static void cyl_backdrop(float px_, float py_, float pz_, float dx, float dy, float dz,
+                         float blur, float& r, float& g, float& b) {
+    float ax = px_ - G_CX, az = pz_ - G_CZ;
+    float A = dx * dx + dz * dz;
+    if (A < 1e-9f) {
+        backdrop_color(G_CX + gsx * BK_R, py_ + dy * BK_R, G_CZ + gsz * BK_R, blur, r, g, b);
+        return;
+    }
+    float B = 2.0f * (ax * dx + az * dz);
+    float C = ax * ax + az * az - BK_R * BK_R;
+    float dsc = B * B - 4 * A * C;
+    float t = dsc > 0 ? (-B + sqrtf(dsc)) / (2 * A) : BK_R;
+    if (t < 0) t = 0;
+    backdrop_color(px_ + dx * t, py_ + dy * t, pz_ + dz * t, blur, r, g, b);
+}
+
+static void scene_color(float px_, float py_, float pz_, float dx, float dy, float dz,
+                        float& r, float& g, float& b) {
+    // ---- 台（y = G_Y0 の **無限** 平面）----
+    // ★ここを有限の円盤にすると、その **外周が画面の中に楕円の線として出る**。
+    //   （カメラは軸から 3.4H 離れているので、半径をいくら広げても縁は消えない。）
+    //   写真にそんな線は無い。無限平面にして、距離で背景色へ溶かす。
+    if (dy < -1e-5f) {
+        float t = (G_Y0 - py_) / dy;
+        if (t > 0.0f) {
+            float hx = px_ + dx * t, hz = pz_ + dz * t;
+            float ex = hx - G_CX, ez = hz - G_CZ;
+            float rr = sqrtf(ex * ex + ez * ez);
+            {
+                // 磨いた台。斜めから見るほど映り込みが強い（Schlick, F0=0.03）。
+                float ct = clampf(-dy, 0, 1);
+                float u = 1.0f - ct, u2 = u * u;
+                float F = 0.03f + 0.97f * (u2 * u2 * u);
+                // 反射先。ざらつきぶん発光をぼかして拾う
+                float mr, mg, mb;
+                cyl_backdrop(hx, G_Y0, hz, dx, -dy, dz, 1.6f, mr, mg, mb);
+                float k = F * 0.80f;
+                r = TBL_C[0] * (1 - k) + mr * k;
+                g = TBL_C[1] * (1 - k) + mg * k;
+                b = TBL_C[2] * (1 - k) + mb * k;
+                // 接地の影 + 台座が集めた光の三日月（写真で底のまわりが少し明るい）
+                float Rb = prof_Ro(G_Y0);
+                float d = rr - Rb;
+                if (d > 0.0f) {
+                    float sh = expf(-(d * d) / (0.55f * G_RMAX * 0.55f * G_RMAX));
+                    float toG = (ex * gsx + ez * gsz) / (rr > 1e-5f ? rr : 1e-5f);
+                    float caus = 0.30f * expf(-(d * d) / (0.30f * G_RMAX * 0.30f * G_RMAX)) * clampf(toG, 0, 1);
+                    float f2 = 1.0f - 0.45f * sh + caus;
+                    r *= f2; g *= f2; b *= f2;
+                }
+                // 遠くは背景へ溶ける（ホリゾント）。
+                // ★測り方は「軸から何マス **奥** か」。半径 rr で測ると手前の台まで
+                //   一緒に溶ける。カメラは水平から 9° しか上にいないので、半径 0.3H の
+                //   所がもう画面の y=456（グラスの足元のすぐ上）に来てしまう。
+                //   写真でも台に見えるのは下端の数十 px だけで、その上はもう背景。
+                float sdep = (hx - G_CX) * gsx + (hz - G_CZ) * gsz;
+                float fade = clampf((sdep - 0.02f * G_H) / (0.40f * G_H), 0, 1);
+                fade = fade * fade * (3.0f - 2.0f * fade);
+                if (fade > 0.0f) {
+                    float sr, sg, sb;
+                    cyl_backdrop(px_, py_, pz_, dx, dy, dz, 0.0f, sr, sg, sb);
+                    r += (sr - r) * fade; g += (sg - g) * fade; b += (sb - b) * fade;
+                }
+                return;
+            }
+        }
+    }
+    // ---- 背景シリンダ（内側から）----
+    cyl_backdrop(px_, py_, pz_, dx, dy, dz, 0.0f, r, g, b);
+}
+
+// ================================================================ ガラスのレイマーチ
+static const float IOR_G = 1.50f;
+static const float GABS[3] = { 0.0030f, 0.0011f, 0.0024f };   // ガラスの吸収。緑がいちばん残る（＝厚い所が緑になる）
+
+static bool bound_cyl(float ox, float oy, float oz, float dx, float dy, float dz, float& t0, float& t1) {
+    const float R = G_RMAX * 1.03f;
+    const float ylo = G_Y0 - 0.03f * G_RMAX, yhi = G_Y0 + G_H + 0.06f * G_RMAX;
+    float ax = ox - G_CX, az = oz - G_CZ;
+    float A = dx * dx + dz * dz;
+    float B = 2.0f * (ax * dx + az * dz);
+    float C = ax * ax + az * az - R * R;
+    float a0 = -1e9f, a1 = 1e9f;
+    if (A > 1e-9f) {
+        float dsc = B * B - 4 * A * C;
+        if (dsc <= 0) return false;
+        float s = sqrtf(dsc);
+        a0 = (-B - s) / (2 * A); a1 = (-B + s) / (2 * A);
+    } else if (C > 0) return false;
+    if (fabsf(dy) > 1e-9f) {
+        float b0 = (ylo - oy) / dy, b1 = (yhi - oy) / dy;
+        if (b0 > b1) { float tt = b0; b0 = b1; b1 = tt; }
+        if (b0 > a0) a0 = b0;
+        if (b1 < a1) a1 = b1;
+    } else if (oy < ylo || oy > yhi) return false;
+    if (a1 <= a0 || a1 <= 0) return false;
+    t0 = a0 > 0 ? a0 : 0.0f; t1 = a1;
+    return true;
+}
+
+// sign = +1: 外から内へ（sd が負になる所）、-1: 内から外へ
+static bool march_surface(float ox, float oy, float oz, float dx, float dy, float dz,
+                          float t0, float t1, float sign, float& tout) {
+    float t = t0;
+    const float mn = 1e-4f * G_RMAX;
+    for (int i = 0; i < 192; ++i) {
+        if (t > t1) return false;
+        float s = sign * sd_glass(ox + dx * t, oy + dy * t, oz + dz * t);
+        if (s < 1e-4f * G_RMAX) { tout = t; return true; }
+        float st = s * 0.85f;
+        t += st > mn ? st : mn;
+    }
+    return false;
+}
+
+struct GRes {
+    bool  hit;
+    float depth;
+    float add[3], mul[3], back[3];
+    bool  cav;
+    float csx, csy;      // キャビティ内のサンプル点（full-res 画面座標）
+};
+
+// 空気の区間 [ta, tb] がキャビティを通るなら、水を拾う画面位置を決める。
+static void probe_cavity(float px_, float py_, float pz_, float dx, float dy, float dz,
+                         float ta, float tb, GRes& R) {
+    const int NS = 10;
+    for (int i = 0; i <= NS; ++i) {
+        float t = ta + (tb - ta) * (i / (float)NS);
+        float x = px_ + dx * t, y = py_ + dy * t, z = pz_ + dz * t;
+        if (!cav_inside(x, y, z)) continue;
+        // 軸にいちばん近づく所まで進める（= グラスの奥行きの真ん中あたり）
+        float ax = x - G_CX, az = z - G_CZ;
+        float den = dx * dx + dz * dz;
+        float L = den > 1e-6f ? -(ax * dx + az * dz) / den : 0.0f;
+        if (L < 0) L = 0; if (L > 2.0f * G_RMAX) L = 2.0f * G_RMAX;
+        float sx, sy, dep;
+        if (project(x + dx * L, y + dy * L, z + dz * L, sx, sy, dep)) {
+            R.cav = true; R.csx = sx; R.csy = sy;
+        }
+        return;
+    }
+}
+
+static void trace_glass(float ox, float oy, float oz, float dx, float dy, float dz, GRes& R) {
+    R.hit = false; R.cav = false; R.depth = 1e9f;
+    R.add[0] = R.add[1] = R.add[2] = 0.0f;
+    R.mul[0] = R.mul[1] = R.mul[2] = 1.0f;
+    float px_ = ox, py_ = oy, pz_ = oz, ddx = dx, ddy = dy, ddz = dz;
+    float t0, t1;
+    if (bound_cyl(px_, py_, pz_, ddx, ddy, ddz, t0, t1)) {
+        bool inG = false;
+        for (int nif = 0; nif < 6; ++nif) {
+            float th;
+            if (!march_surface(px_, py_, pz_, ddx, ddy, ddz, t0, t1, inG ? -1.0f : 1.0f, th)) break;
+            if (inG) {                                       // ガラスの中を通った距離ぶん吸収
+                float L = th - t0;
+                R.mul[0] *= expf(-GABS[0] * L); R.mul[1] *= expf(-GABS[1] * L); R.mul[2] *= expf(-GABS[2] * L);
+            } else if (!R.cav) {
+                probe_cavity(px_, py_, pz_, ddx, ddy, ddz, t0, th, R);
+            }
+            float hx = px_ + ddx * th, hy = py_ + ddy * th, hz = pz_ + ddz * th;
+            float nx, ny, nz; sd_normal(hx, hy, hz, nx, ny, nz);
+            float dn = ddx * nx + ddy * ny + ddz * nz;
+            if (dn > 0) { nx = -nx; ny = -ny; nz = -nz; dn = -dn; }
+            if (!R.hit) { R.hit = true; R.depth = view_depth(hx, hy, hz); }
+
+            float eta = inG ? IOR_G : (1.0f / IOR_G);
+            float ci = -dn;
+            float kk2 = 1.0f - eta * eta * (1.0f - ci * ci);
+            float rx = ddx - 2 * dn * nx, ry = ddy - 2 * dn * ny, rz = ddz - 2 * dn * nz;
+            float er, eg, eb;
+            scene_color(hx, hy, hz, rx, ry, rz, er, eg, eb);
+            float F;
+            if (kk2 < 0.0f) F = 1.0f;                        // 全反射
+            else { float u = 1.0f - ci, u2 = u * u; F = 0.04f + 0.96f * (u2 * u2 * u); }
+            R.add[0] += R.mul[0] * F * er; R.add[1] += R.mul[1] * F * eg; R.add[2] += R.mul[2] * F * eb;
+            R.mul[0] *= (1 - F); R.mul[1] *= (1 - F); R.mul[2] *= (1 - F);
+            if (kk2 < 0.0f) { R.mul[0] = R.mul[1] = R.mul[2] = 0.0f; break; }
+
+            float f = eta * ci - sqrtf(kk2);
+            float ndx = eta * ddx + f * nx, ndy = eta * ddy + f * ny, ndz = eta * ddz + f * nz;
+            float nl = 1.0f / sqrtf(ndx * ndx + ndy * ndy + ndz * ndz);
+            px_ = hx; py_ = hy; pz_ = hz;
+            ddx = ndx * nl; ddy = ndy * nl; ddz = ndz * nl;
+            inG = !inG;
+            // 方向が変わったので境界も引き直す。表面から少し浮かせて再出発する。
+            t0 = 0.004f * G_RMAX;
+            float b0, b1;
+            if (!bound_cyl(px_, py_, pz_, ddx, ddy, ddz, b0, b1)) break;
+            t1 = b1;
+            if (R.mul[0] + R.mul[1] + R.mul[2] < 0.004f) break;
+        }
+    }
+    scene_color(px_, py_, pz_, ddx, ddy, ddz, R.back[0], R.back[1], R.back[2]);
+}
+
+// ================================================================ 焼いたバッファ
+static std::vector<uint32_t> bgClean;    // 合成に使う背景（グレイン無し）
+static std::vector<uint32_t> bgOut;      // ガラスも流体も無い画素はこれをそのまま使う
+static std::vector<uint8_t>  gCov, gCav;
+static std::vector<float>    gDep;
+static std::vector<uint32_t> gAddP, gMulP, gBackP;
+static std::vector<int16_t>  gOff;
+static int gbX0, gbX1, gbY0, gbY1;       // ガラスの画面上の矩形
+static std::vector<int8_t>   grainT;     // 256x256
+
+static void build_grain() {
+    grainT.resize(256 * 256);
+    uint32_t s = 2463534242u;
+    for (int i = 0; i < 256 * 256; ++i) {
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        int v = (int)(s & 1023) - 512;
+        grainT[i] = (int8_t)((v * 9) / 512);          // ±9/255 くらい
+    }
+}
+static inline int grain_at(int x, int y) { return grainT[((y & 255) << 8) | (x & 255)]; }
+
+static void bake_background() {
+    bgClean.assign((size_t)FW * FH, 0);
+    bgOut.assign((size_t)FW * FH, 0);
+    for (int y = 0; y < FH; ++y)
+        for (int x = 0; x < FW; ++x) {
+            float dx, dy, dz; ray_full(x + 0.5f, y + 0.5f, dx, dy, dz);
+            float r, g, b; scene_color(camX, camY, camZ, dx, dy, dz, r, g, b);
+            // 周辺減光。写真の四隅の落ち方に合わせる
+            float u = (x - FW * 0.5f) / (FW * 0.5f), v = (y - FH * 0.5f) / (FH * 0.5f);
+            // 周辺減光。写真は **四隅だけ** がぐっと落ちて、辺の中央はさほど落ちない。
+            // 二次式そのままだと辺が落ちすぎるので、半径を頭打ちにしてから二乗する。
+            float q = sqrtf(u * u * 0.55f + v * v) * (1.0f / 1.30f);
+            if (q > 1.0f) q = 1.0f;
+            float vg = 1.0f - 0.52f * q * q;
+            r *= vg; g *= vg; b *= vg;
+            size_t o = (size_t)y * FW + x;
+            bgClean[o] = packc(r, g, b, 1.0f);
+            int gn = grain_at(x, y);
+            bgOut[o] = rgb(cl255(r * 255 + gn), cl255(g * 255 + gn), cl255(b * 255 + gn));
+        }
+}
+
+// ガラスを焼く。★カメラが動かない限り、これは1回だけ。
+static double tBake = 0;
+static void bake_glass() {
+    const size_t NP = (size_t)FW * FH;
+    gCov.assign(NP, 0); gCav.assign(NP, 0);
+    gDep.assign(NP, 1e9f);
+    gAddP.assign(NP, 0); gMulP.assign(NP, 0); gBackP.assign(NP, 0);
+    gOff.assign(NP * 2, 0);
+    gbX0 = FW; gbX1 = -1; gbY0 = FH; gbY1 = -1;
+
+    // ガラスの外接円柱を画面に落として、探す範囲を絞る
+    {
+        float xmin = 1e9f, xmax = -1e9f, ymin = 1e9f, ymax = -1e9f;
+        for (int i = 0; i < 32; ++i) {
+            float a = 6.2831853f * i / 32.0f;
+            for (int s = 0; s < 2; ++s) {
+                float yy = s ? G_Y0 + G_H + 0.1f : G_Y0 - 0.1f;
+                float sx, sy, dep;
+                if (project(G_CX + G_RMAX * 1.05f * cosf(a), yy, G_CZ + G_RMAX * 1.05f * sinf(a), sx, sy, dep)) {
+                    if (sx < xmin) xmin = sx; if (sx > xmax) xmax = sx;
+                    if (sy < ymin) ymin = sy; if (sy > ymax) ymax = sy;
+                }
+            }
+        }
+        gbX0 = (int)xmin - 2; gbX1 = (int)xmax + 2;
+        gbY0 = (int)ymin - 2; gbY1 = (int)ymax + 2;
+        if (gbX0 < 0) gbX0 = 0; if (gbY0 < 0) gbY0 = 0;
+        if (gbX1 > FW - 1) gbX1 = FW - 1; if (gbY1 > FH - 1) gbY1 = FH - 1;
+    }
+    if (gbX1 < gbX0) return;
+
+    auto store = [&](size_t o, const GRes& R, float cov) {
+        gCov[o] = (uint8_t)cl255(cov * 255.0f);
+        gDep[o] = R.depth;
+        gAddP[o] = packc(R.add[0], R.add[1], R.add[2], ADD_SCALE);
+        gMulP[o] = packc(R.mul[0], R.mul[1], R.mul[2], 1.0f);
+        gBackP[o] = packc(R.back[0], R.back[1], R.back[2], 1.0f);
+    };
+
+    // --- 1サンプル ---
+    for (int y = gbY0; y <= gbY1; ++y)
+        for (int x = gbX0; x <= gbX1; ++x) {
+            float dx, dy, dz; ray_full(x + 0.5f, y + 0.5f, dx, dy, dz);
+            GRes R; trace_glass(camX, camY, camZ, dx, dy, dz, R);
+            size_t o = (size_t)y * FW + x;
+            if (!R.hit) continue;
+            store(o, R, 1.0f);
+            if (R.cav) {
+                gCav[o] = 1;
+                int ox = (int)lrintf(R.csx - (x + 0.5f)), oy = (int)lrintf(R.csy - (y + 0.5f));
+                if (ox < -30000) ox = -30000; if (ox > 30000) ox = 30000;
+                if (oy < -30000) oy = -30000; if (oy > 30000) oy = 30000;
+                gOff[o * 2] = (int16_t)ox; gOff[o * 2 + 1] = (int16_t)oy;
+            }
+        }
+
+    // --- 隣と食い違う所だけ 2x2 で撃ち直す（輪郭と、屈折が暴れる所）---
+    // ★全画素を 4 倍にすると焼き直しが 4 倍になる。差が出る所だけで十分。
+    std::vector<uint8_t> needAA((size_t)FW * FH, 0);
+    for (int y = gbY0; y <= gbY1; ++y)
+        for (int x = gbX0; x <= gbX1; ++x) {
+            size_t o = (size_t)y * FW + x;
+            int c = gCov[o];
+            bool aa = false;
+            for (int d = 0; d < 4 && !aa; ++d) {
+                int nx = x + (d == 0) - (d == 1), ny = y + (d == 2) - (d == 3);
+                if (nx < 0 || ny < 0 || nx >= FW || ny >= FH) continue;
+                size_t p = (size_t)ny * FW + nx;
+                if ((gCov[p] != 0) != (c != 0)) { aa = true; break; }
+                if (c) {
+                    uint32_t a = gBackP[o], b = gBackP[p];
+                    int dr = (int)(a & 255) - (int)(b & 255);
+                    int dg = (int)((a >> 8) & 255) - (int)((b >> 8) & 255);
+                    int db2 = (int)((a >> 16) & 255) - (int)((b >> 16) & 255);
+                    if (abs(dr) + abs(dg) + abs(db2) > 40) aa = true;
+                }
+            }
+            needAA[o] = aa;
+        }
+    for (int y = gbY0; y <= gbY1; ++y)
+        for (int x = gbX0; x <= gbX1; ++x) {
+            size_t o = (size_t)y * FW + x;
+            if (!needAA[o]) continue;
+            float ar[3] = {0,0,0}, mr[3] = {0,0,0}, br[3] = {0,0,0};
+            float cov = 0, dep = 1e9f;
+            int ncav = 0; float csx = 0, csy = 0;
+            for (int sy = 0; sy < 2; ++sy) for (int sx = 0; sx < 2; ++sx) {
+                float fx = x + 0.25f + 0.5f * sx, fy = y + 0.25f + 0.5f * sy;
+                float dx, dy, dz; ray_full(fx, fy, dx, dy, dz);
+                GRes R; trace_glass(camX, camY, camZ, dx, dy, dz, R);
+                if (!R.hit) continue;
+                cov += 0.25f;
+                if (R.depth < dep) dep = R.depth;
+                for (int c = 0; c < 3; ++c) { ar[c] += R.add[c]; mr[c] += R.mul[c]; br[c] += R.back[c]; }
+                if (R.cav) { ncav++; csx += R.csx - fx; csy += R.csy - fy; }
+            }
+            if (cov <= 0.0f) { gCov[o] = 0; continue; }
+            float inv = 1.0f / (cov * 4.0f);
+            GRes A; A.depth = dep;
+            for (int c = 0; c < 3; ++c) { A.add[c] = ar[c] * inv; A.mul[c] = mr[c] * inv; A.back[c] = br[c] * inv; }
+            store(o, A, cov);
+            if (ncav) {
+                gCav[o] = 1;
+                gOff[o * 2] = (int16_t)lrintf(csx / ncav);
+                gOff[o * 2 + 1] = (int16_t)lrintf(csy / ncav);
+            } else gCav[o] = 0;
+        }
+}
+
+// 台に映るガラス。反射光線をもう一度撃つ（空のガラスの色でよい。暗くて滲むので）。
+static void bake_table_reflection() {
+    if (gbX1 < gbX0) return;
+    int y0 = gbY1 - 2, y1 = gbY1 + (int)(0.28f * (gbY1 - gbY0));
+    if (y1 > FH - 1) y1 = FH - 1;
+    if (y0 < 0) y0 = 0;
+    int x0 = gbX0 - 8, x1 = gbX1 + 8;
+    if (x0 < 0) x0 = 0; if (x1 > FW - 1) x1 = FW - 1;
+    if (y1 <= y0) return;
+
+    const int W = x1 - x0 + 1, H = y1 - y0 + 1;
+    std::vector<float> ref((size_t)W * H * 4, 0.0f);     // rgb + weight
+    for (int y = y0; y <= y1; ++y)
+        for (int x = x0; x <= x1; ++x) {
+            if (gCov[(size_t)y * FW + x]) continue;      // ガラス本体が写っている所は飛ばす
+            float dx, dy, dz; ray_full(x + 0.5f, y + 0.5f, dx, dy, dz);
+            if (dy > -1e-5f) continue;
+            float t = (G_Y0 - camY) / dy;
+            if (t <= 0) continue;
+            float hx = camX + dx * t, hz = camZ + dz * t;
+            float ex = hx - G_CX, ez = hz - G_CZ;
+            if (ex * ex + ez * ez > (BK_R * 0.8f) * (BK_R * 0.8f)) continue;
+            GRes R; trace_glass(hx, G_Y0 + 1e-3f, hz, dx, -dy, dz, R);
+            if (!R.hit) continue;
+            float ct = clampf(-dy, 0, 1);
+            float u = 1.0f - ct, u2 = u * u;
+            float F = 0.03f + 0.97f * (u2 * u2 * u);
+            size_t o = ((size_t)(y - y0) * W + (x - x0)) * 4;
+            for (int c = 0; c < 3; ++c) ref[o + c] = R.add[c] + R.mul[c] * R.back[c];
+            ref[o + 3] = F * 0.75f;
+        }
+    // 台はつるつるではないので少しぼかす（縦のほうを強く）
+    std::vector<float> tmp(ref.size(), 0.0f);
+    for (int pass = 0; pass < 2; ++pass) {
+        int stride = pass == 0 ? 4 : W * 4;
+        int lim = pass == 0 ? W : H;
+        int fs = pass == 0 ? 2 : 4;
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+            size_t o = ((size_t)y * W + x) * 4;
+            int idx = pass == 0 ? x : y;
+            float s[4] = { ref[o], ref[o+1], ref[o+2], ref[o+3] };
+            float wsum = 1.0f;
+            for (int t = 1; t <= fs; ++t) {
+                float w = 1.0f / (1.0f + t);
+                if (idx - t >= 0)   { for (int c = 0; c < 4; ++c) s[c] += w * ref[o - (size_t)t * stride + c]; wsum += w; }
+                if (idx + t < lim)  { for (int c = 0; c < 4; ++c) s[c] += w * ref[o + (size_t)t * stride + c]; wsum += w; }
+            }
+            for (int c = 0; c < 4; ++c) tmp[o + c] = s[c] / wsum;
+        }
+        ref.swap(tmp);
+    }
+    for (int y = y0; y <= y1; ++y)
+        for (int x = x0; x <= x1; ++x) {
+            size_t o = ((size_t)(y - y0) * W + (x - x0)) * 4;
+            float w = ref[o + 3];
+            if (w < 0.002f) continue;
+            size_t d = (size_t)y * FW + x;
+            float br, bg, bb; unpackc(bgClean[d], br, bg, bb, 1.0f);
+            float r = br * (1 - w) + ref[o] * w;
+            float g = bg * (1 - w) + ref[o+1] * w;
+            float b = bb * (1 - w) + ref[o+2] * w;
+            bgClean[d] = packc(r, g, b, 1.0f);
+            int gn = grain_at(x, y);
+            bgOut[d] = rgb(cl255(r * 255 + gn), cl255(g * 255 + gn), cl255(b * 255 + gn));
+        }
+}
+
+static bool bakeDirty = true;
+static void bake_all() {
+    double t = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now().time_since_epoch()).count();
+    bake_background();
+    bake_glass();
+    bake_table_reflection();
+    tBake = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now().time_since_epoch()).count() - t;
+    bakeDirty = false;
+}
+
+// ================================================================ 流体（画面空間）
+// 本家 webgpu-ocean の5段そのまま。屈折の行き先だけが「焼いたガラス越しの背景」に変わる。
+static std::vector<uint32_t> px;
+static std::vector<float> depthBuf, tmpBuf;
+static std::vector<float> thickBuf, thickTmp;
+static std::vector<float> foamBuf, foamTmp;
+static std::vector<float> fMul, fAdd;      // 3 * RW*RH (fMul = 1-alpha, fAdd = 前乗算した色)
+static const float BIG = 1e9f;
+
+static int RS = 1;
+static int RW = FW, RH = FH;
+static const int TS = 4;
+static const int TW = FW / TS, THH = FH / TS;
+static inline float rcamF() { return camF / RS; }
+static void set_rs(int rs) {
+    if (rs < 1) rs = 1; if (rs > 4) rs = 4;
+    RS = rs; RW = FW / RS; RH = FH / RS;
+}
+
+static float p_radius = 0.62f;
+static float p_absorb = 0.32f;             // ★海より薄い。グラス1杯ぶんの水はほとんど色が付かない
+static const float DIFF_R = 0.55f, DIFF_G = 0.82f, DIFF_B = 0.93f;
+static int   p_mode   = 0;                 // 0:水 1:法線 2:深度 3:厚み 4:泡 5:粒子 6:ガラスだけ
+static float p_smooth = 1.25f;
+static float p_foam   = 0.35f;
+static const float TALPHA = 0.05f;
+static const int   FILT_ITER = 4;
+static const int   BLUR_SCALE = 10;
+static const int   BLUR_FILTER_SIZE = 12;
+static int p_hud = 1;
+static long frameNo = 0;
+
+static const int EXPN = 2048;
+static float expLut[EXPN + 1];
+static const int SQN = 1024;
+static float sqLut[SQN + 1];
+static void build_luts() {
+    for (int i = 0; i <= EXPN; ++i) expLut[i] = expf(-(float)i * (12.0f / EXPN));
+    for (int i = 0; i <= SQN; ++i) sqLut[i] = sqrtf(1.0f - (float)i / SQN);
+}
+static inline float fsq1m(float d2) { return sqLut[(int)(d2 * SQN)]; }
+static inline float fexp(float negx) {
+    float a = -negx;
+    if (a >= 12.0f) return 0.0f;
+    return expLut[(int)(a * (EXPN / 12.0f))];
+}
+
+static long dbgDrawn = 0;
+static int bbX0, bbX1, bbY0, bbY1;
+
+static void pass_depth() {
+    std::fill(depthBuf.begin(), depthBuf.begin() + (size_t)RW * RH, BIG);
+    std::fill(thickBuf.begin(), thickBuf.end(), 0.0f);
+    std::fill(foamBuf.begin(), foamBuf.end(), 0.0f);
+    const float rw = p_radius;
+    const float fD = camF / RS, fT = camF / TS;
+    dbgDrawn = 0;
+    bbX0 = RW; bbX1 = -1; bbY0 = RH; bbY1 = -1;
+    const int NP = (int)pars.size();
+    // 手前から撒くと早期打ち切りがよく効く。粒子はセル順（k が外側）に並んでいる。
+    int i0 = 0, i1 = NP, istep = 1;
+    if (camZ > tgtZ) { i0 = NP - 1; i1 = -1; istep = -1; }
+    for (int ip = i0; ip != i1; ip += istep) {
+        const Par& q = pars[ip];
+        float sx, sy, dep;
+        if (!project(q.x, q.y, q.z, sx, sy, dep)) continue;
+        dbgDrawn++;
+        {   // 深度
+            float cx = sx / RS, cy = sy / RS;
+            float rs = fD * rw / dep;
+            if (rs < 0.6f) rs = 0.6f;
+            int x0 = (int)(cx - rs), x1 = (int)(cx + rs) + 1;
+            int y0 = (int)(cy - rs), y1 = (int)(cy + rs) + 1;
+            if (!(x1 < 0 || y1 < 0 || x0 >= RW || y0 >= RH)) {
+                if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+                if (x1 > RW - 1) x1 = RW - 1; if (y1 > RH - 1) y1 = RH - 1;
+                if (x0 < bbX0) bbX0 = x0; if (x1 > bbX1) bbX1 = x1;
+                if (y0 < bbY0) bbY0 = y0; if (y1 > bbY1) bbY1 = y1;
+                float inv = 1.0f / (rs * rs);
+                const float znear = dep - rw;
+                for (int y = y0; y <= y1; ++y) {
+                    float ddy = y + 0.5f - cy;
+                    float* d = &depthBuf[(size_t)y * RW];
+                    for (int x = x0; x <= x1; ++x) {
+                        if (znear >= d[x]) continue;
+                        float ddx = x + 0.5f - cx;
+                        float d2 = (ddx * ddx + ddy * ddy) * inv;
+                        if (d2 >= 1.0f) continue;
+                        float z = dep - rw * fsq1m(d2);
+                        if (z < d[x]) d[x] = z;
+                    }
+                }
+            }
+        }
+        {   // 厚み ＋ 泡（どちらも深度テスト無しで全粒子を加算）
+            float cx = sx / TS, cy = sy / TS;
+            float rs = fT * rw / dep;
+            float amp = 1.0f;
+            if (rs < 0.8f) { float s = rs / 0.8f; amp = s * s; rs = 0.8f; }
+            int x0 = (int)(cx - rs), x1 = (int)(cx + rs) + 1;
+            int y0 = (int)(cy - rs), y1 = (int)(cy + rs) + 1;
+            if (x1 < 0 || y1 < 0 || x0 >= TW || y0 >= THH) continue;
+            if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+            if (x1 > TW - 1) x1 = TW - 1; if (y1 > THH - 1) y1 = THH - 1;
+            float inv = 1.0f / (rs * rs), a = amp * TALPHA;
+            float af = a * q.foam;
+            for (int y = y0; y <= y1; ++y) {
+                float ddy = y + 0.5f - cy;
+                float* t = &thickBuf[(size_t)y * TW];
+                float* f = &foamBuf[(size_t)y * TW];
+                for (int x = x0; x <= x1; ++x) {
+                    float ddx = x + 0.5f - cx;
+                    float d2 = (ddx * ddx + ddy * ddy) * inv;
+                    if (d2 >= 1.0f) continue;
+                    float s = fsq1m(d2);
+                    t[x] += a * s;
+                    if (af > 0.0f) f[x] += af * s;
+                }
+            }
+        }
+    }
+}
+
+static int filt_size_max = 0;
+static void filter_depth() {
+    if (bbX1 < bbX0) return;
+    const float Kfs = (float)BLUR_FILTER_SIZE * (2.0f * p_radius) * 0.05f
+                      * ((float)RH * 0.5f) / TAN_HALF_FOV * p_smooth;
+    const int FSCAP = 24;
+    const float sigd = (p_radius * BLUR_SCALE) / 3.0f;
+    const float two_sigd = 2.0f * sigd * sigd;
+    static float wsp[FSCAP + 1][FSCAP + 1];
+    for (int fs = 1; fs <= FSCAP; ++fs) {
+        float sig = (float)fs / 3.0f, inv2 = 1.0f / (2.0f * sig * sig);
+        for (int t = 0; t <= fs; ++t) wsp[fs][t] = expf(-(float)(t * t) * inv2);
+    }
+    int fy0 = bbY0 - 1, fy1 = bbY1 + 1, fx0 = bbX0 - 1, fx1 = bbX1 + 1;
+    if (fy0 < 0) fy0 = 0; if (fx0 < 0) fx0 = 0;
+    if (fy1 > RH - 1) fy1 = RH - 1; if (fx1 > RW - 1) fx1 = RW - 1;
+
+    filt_size_max = 0;
+    for (int it = 0; it < FILT_ITER; ++it) {
+        for (int pass = 0; pass < 2; ++pass) {
+            const int stride = pass == 0 ? 1 : RW;
+            for (int y = fy0; y <= fy1; ++y) {
+                for (int x = fx0; x <= fx1; ++x) {
+                    size_t o = (size_t)y * RW + x;
+                    float c = depthBuf[o];
+                    if (c >= BIG) { tmpBuf[o] = BIG; continue; }
+                    int fs = (int)ceilf(Kfs / c);
+                    if (fs < 1) fs = 1; if (fs > FSCAP) fs = FSCAP;
+                    if (fs > filt_size_max) filt_size_max = fs;
+                    const float* wr = wsp[fs];
+                    int lim = pass == 0 ? x : y;
+                    int ext = pass == 0 ? RW - 1 - x : RH - 1 - y;
+                    float sum = c, wsum = 1.0f;
+                    for (int t = 1; t <= fs; ++t) {
+                        float w = wr[t];
+                        for (int s = -1; s <= 1; s += 2) {
+                            if (s < 0 ? t > lim : t > ext) continue;
+                            float d = depthBuf[o + (size_t)(s * t * stride)];
+                            if (d >= BIG) continue;
+                            float rd = d - c;
+                            float wd = w * fexp(-rd * rd / two_sigd);
+                            sum += d * wd; wsum += wd;
+                        }
+                    }
+                    tmpBuf[o] = sum / wsum;
+                }
+            }
+            depthBuf.swap(tmpBuf);
+        }
+    }
+}
+
+static void blur_tw(std::vector<float>& a, std::vector<float>& b, int fs) {
+    const float sig = (float)fs / 3.0f, inv_two_sig = 1.0f / (2.0f * sig * sig);
+    float w[16];
+    for (int i = 0; i <= fs && i < 16; ++i) w[i] = expf(-(float)(i * i) * inv_two_sig);
+    for (int pass = 0; pass < 2; ++pass) {
+        const int stride = pass == 0 ? 1 : TW;
+        for (int y = 0; y < THH; ++y) for (int x = 0; x < TW; ++x) {
+            size_t o = (size_t)y * TW + x;
+            int lim = pass == 0 ? x : y;
+            int ext = pass == 0 ? TW - 1 - x : THH - 1 - y;
+            float sum = a[o], wsum = 1.0f;
+            for (int t = 1; t <= fs; ++t) {
+                if (t <= lim) { sum += w[t] * a[o - (size_t)(t * stride)]; wsum += w[t]; }
+                if (t <= ext) { sum += w[t] * a[o + (size_t)(t * stride)]; wsum += w[t]; }
+            }
+            b[o] = sum / wsum;
+        }
+        a.swap(b);
+    }
+}
+
+static inline float samp_tw(const std::vector<float>& t, int x, int y) {
+    float fx = ((x + 0.5f) * RS) / TS - 0.5f, fy = ((y + 0.5f) * RS) / TS - 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float ax = fx - x0, ay = fy - y0;
+    if (x0 < 0) { x0 = 0; ax = 0; } if (x0 > TW - 2) { x0 = TW - 2; ax = 1; }
+    if (y0 < 0) { y0 = 0; ay = 0; } if (y0 > THH - 2) { y0 = THH - 2; ay = 1; }
+    const float* p = &t[(size_t)y0 * TW + x0];
+    return p[0] * (1 - ax) * (1 - ay) + p[1] * ax * (1 - ay)
+         + p[TW] * (1 - ax) * ay + p[TW + 1] * ax * ay;
+}
+static inline void eye_pos(int x, int y, float z, float& ex, float& ey, float& ez) {
+    ex = (x + 0.5f - RW * 0.5f) * z / rcamF();
+    ey = -(y + 0.5f - RH * 0.5f) * z / rcamF();
+    ez = z;
+}
+
+// ---- 法線 → Fresnel / Beer / Blinn-Phong ----
+// 出すのは色ではなく **(掛ける項, 足す項)**。合成のときに背景が決まるので。
+static void shade_fluid() {
+    const size_t NRS = (size_t)RW * RH;
+    std::fill(fMul.begin(), fMul.begin() + NRS * 3, 1.0f);
+    std::fill(fAdd.begin(), fAdd.begin() + NRS * 3, 0.0f);
+    if (bbX1 < bbX0 || bbY1 < bbY0) return;
+    int sy0 = bbY0 - 2, sy1 = bbY1 + 2, sx0 = bbX0 - 2, sx1 = bbX1 + 2;
+    if (sy0 < 0) sy0 = 0; if (sx0 < 0) sx0 = 0;
+    if (sy1 > RH - 1) sy1 = RH - 1; if (sx1 > RW - 1) sx1 = RW - 1;
+
+    for (int y = sy0; y <= sy1; ++y) {
+        for (int x = sx0; x <= sx1; ++x) {
+            size_t o = (size_t)y * RW + x;
+            float z = depthBuf[o];
+            if (z >= BIG) continue;
+
+            float zl = (x > 0)      ? depthBuf[o - 1]  : z;
+            float zr = (x < RW - 1) ? depthBuf[o + 1]  : z;
+            float zu = (y > 0)      ? depthBuf[o - RW] : z;
+            float zd = (y < RH - 1) ? depthBuf[o + RW] : z;
+            if (zl >= BIG) zl = z; if (zr >= BIG) zr = z;
+            if (zu >= BIG) zu = z; if (zd >= BIG) zd = z;
+            float ex, ey, ez, ax, ay, az, bx, by, bz;
+            eye_pos(x, y, z, ex, ey, ez);
+            float p1x, p1y, p1z, p2x, p2y, p2z;
+            // ★左右・上下それぞれ **z の差が小さいほう** を採る（シルエットで法線が寝ないように）
+            if (fabsf(zr - z) < fabsf(z - zl)) { eye_pos(x + 1, y, zr, p1x, p1y, p1z); ax = p1x - ex; ay = p1y - ey; az = p1z - ez; }
+            else { eye_pos(x - 1, y, zl, p1x, p1y, p1z); ax = ex - p1x; ay = ey - p1y; az = ez - p1z; }
+            if (fabsf(zd - z) < fabsf(z - zu)) { eye_pos(x, y + 1, zd, p2x, p2y, p2z); bx = p2x - ex; by = p2y - ey; bz = p2z - ez; }
+            else { eye_pos(x, y - 1, zu, p2x, p2y, p2z); bx = ex - p2x; by = ey - p2y; bz = ez - p2z; }
+            float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+            float nl = sqrtf(nx * nx + ny * ny + nz * nz);
+            if (nl < 1e-12f) { nx = 0; ny = 0; nz = -1; } else { nx /= nl; ny /= nl; nz /= nl; }
+            if (nz > 0) { nx = -nx; ny = -ny; nz = -nz; }
+
+            // 視空間法線 → ワールド
+            float wy_ = cpit * ny - spit * nz;
+            float cz_ = spit * ny + cpit * nz;
+            float wx_ = cyaw * nx + syaw * cz_;
+            float wz_ = -syaw * nx + cyaw * cz_;
+
+            if (p_mode == 1) {
+                fMul[o*3] = fMul[o*3+1] = fMul[o*3+2] = 0.0f;
+                fAdd[o*3] = wx_*0.5f+0.5f; fAdd[o*3+1] = wy_*0.5f+0.5f; fAdd[o*3+2] = wz_*0.5f+0.5f;
+                continue;
+            }
+            if (p_mode == 2) {
+                float t = clampf((z - camR * 0.72f) / (camR * 0.5f), 0, 1);
+                fMul[o*3] = fMul[o*3+1] = fMul[o*3+2] = 0.0f;
+                fAdd[o*3] = fAdd[o*3+1] = fAdd[o*3+2] = 1 - t; continue;
+            }
+            if (p_mode == 3) {
+                float t = clampf(samp_tw(thickBuf, x, y) * 0.5f, 0, 1);
+                fMul[o*3] = fMul[o*3+1] = fMul[o*3+2] = 0.0f;
+                fAdd[o*3] = t*0.35f; fAdd[o*3+1] = t*0.7f; fAdd[o*3+2] = t; continue;
+            }
+            if (p_mode == 4) {
+                float t = clampf(samp_tw(foamBuf, x, y) * 4.0f, 0, 1);
+                fMul[o*3] = fMul[o*3+1] = fMul[o*3+2] = 0.0f;
+                fAdd[o*3] = fAdd[o*3+1] = fAdd[o*3+2] = t; continue;
+            }
+
+            // 視線（ワールド）と、水面のワールド位置
+            float vx, vy, vz, wpx, wpy, wpz;
+            {
+                float wy2 = cpit * ey - spit * ez;
+                float cz2 = spit * ey + cpit * ez;
+                float wx2 = cyaw * ex + syaw * cz2;
+                float wz2 = -syaw * ex + cyaw * cz2;
+                wpx = camX + wx2; wpy = camY + wy2; wpz = camZ + wz2;
+                float n2 = 1.0f / sqrtf(wx2 * wx2 + wy2 * wy2 + wz2 * wz2);
+                vx = wx2 * n2; vy = wy2 * n2; vz = wz2 * n2;
+            }
+
+            float dot = vx * wx_ + vy * wy_ + vz * wz_;
+            float ct = clampf(-dot, 0, 1);
+
+            // --- 屈折。★ここが本家との一番の違い。---
+            // webgpu-ocean は「屈折の先は真後ろの平らな灰」で済ませている。海面ならそれでいい。
+            // ここは **逆光** で、しかも飛沫の面はあらゆる向きを向いている。真後ろを引くと
+            // 飛沫まで背景の明るさになって、白いモヤになる。
+            // 写真の飛沫は (37,42,64) ＝ **暗い**。曲がった水面が拾っているのは、明るい
+            // ソフトボックスではなく **横や手前の暗がり** だから。
+            // だから屈折方向でシーンを引き直す。これだけで飛沫が「逆光の影」になる。
+            float rr_, rg_, rb_;
+            {
+                const float eta = 1.0f / 1.333f;
+                float k2 = 1.0f - eta * eta * (1.0f - ct * ct);
+                float tx, ty, tz;
+                if (k2 < 0.0f) { tx = vx - 2 * dot * wx_; ty = vy - 2 * dot * wy_; tz = vz - 2 * dot * wz_; }
+                else {
+                    float f2 = eta * ct - sqrtf(k2);
+                    tx = eta * vx + f2 * wx_; ty = eta * vy + f2 * wy_; tz = eta * vz + f2 * wz_;
+                }
+                scene_color(wpx, wpy, wpz, tx, ty, tz, rr_, rg_, rb_);
+            }
+
+            // --- Beer-Lambert（厚いほど赤から吸われる）---
+            float d = p_absorb * samp_tw(thickBuf, x, y);
+            rr_ *= fexp(-d * (1.0f - DIFF_R));
+            rg_ *= fexp(-d * (1.0f - DIFF_G));
+            rb_ *= fexp(-d * (1.0f - DIFF_B));
+
+            // --- 反射（この場面の「空」は背景そのもの）---
+            float rxv = vx - 2 * dot * wx_, ryv = vy - 2 * dot * wy_, rzv = vz - 2 * dot * wz_;
+            float sr, sg, sb; scene_color(wpx, wpy, wpz, rxv, ryv, rzv, sr, sg, sb);
+
+            // --- Fresnel（Schlick, F0 = 0.02。本家と同じ）---
+            float u = 1.0f - ct, u2 = u * u;
+            float F = 0.02f + 0.98f * (u2 * u2 * u);
+
+            // --- 泡。気泡を巻き込んだ所は透過を潰して白く散らす ---
+            float fo = clampf(samp_tw(foamBuf, x, y) * 3.4f * p_foam, 0, 1);
+            fo *= fo * (3.0f - 2.0f * fo);
+            float amb = 0.30f + 0.55f * clampf((sr + sg + sb) * 0.333f, 0, 1);
+
+            // ★屈折の色をそのまま持つので、後ろは透けない（fMul = 0）。
+            //   輪郭の1画素だけ、双一次で fMul→1 / fAdd→0 に落ちてアルファ合成になる。
+            fMul[o*3+0] = fMul[o*3+1] = fMul[o*3+2] = 0.0f;
+
+            float km = (1 - F) * (1 - fo);
+            float addR = rr_ * km + sr * F + fo * (1 - F) * amb * 0.92f;
+            float addG = rg_ * km + sg * F + fo * (1 - F) * amb * 0.95f;
+            float addB = rb_ * km + sb * F + fo * (1 - F) * amb * 1.00f;
+
+            // --- Blinn-Phong。lightDir はワールドの発光方向（＝逆光）---
+            float lx = -gsx, ly = -0.25f, lz = -gsz;
+            float ll = 1.0f / sqrtf(lx * lx + ly * ly + lz * lz);
+            lx *= ll; ly *= ll; lz *= ll;
+            float hx2 = lx - vx, hy2 = ly - vy, hz2 = lz - vz;
+            float hl = 1.0f / sqrtf(hx2 * hx2 + hy2 * hy2 + hz2 * hz2 + 1e-9f);
+            float sp = clampf((hx2 * wx_ + hy2 * wy_ + hz2 * wz_) * hl, 0, 1);
+            float s2 = sp * sp; s2 *= s2; s2 *= s2; s2 *= s2;
+            s2 *= s2; s2 *= s2; s2 *= s2; s2 *= s2;                  // sp^256
+            addR += s2; addG += s2; addB += s2;
+
+            fAdd[o*3+0] = addR; fAdd[o*3+1] = addG; fAdd[o*3+2] = addB;
+        }
+    }
+}
+
+// 流体を full-res 座標で読む。掛ける項・足す項は双一次、深度は最近傍4点の最小。
+static inline float fluid_tap(float fx, float fy, float* mul, float* add) {
+    int x0 = (int)floorf(fx - 0.5f), y0 = (int)floorf(fy - 0.5f);
+    float ax = fx - 0.5f - x0, ay = fy - 0.5f - y0;
+    if (x0 < 0) { x0 = 0; ax = 0; } if (x0 > RW - 2) { x0 = RW - 2; ax = 1; }
+    if (y0 < 0) { y0 = 0; ay = 0; } if (y0 > RH - 2) { y0 = RH - 2; ay = 1; }
+    size_t i00 = (size_t)y0 * RW + x0, i01 = i00 + 1, i10 = i00 + RW, i11 = i10 + 1;
+    float w00 = (1 - ax) * (1 - ay), w01 = ax * (1 - ay), w10 = (1 - ax) * ay, w11 = ax * ay;
+    for (int c = 0; c < 3; ++c) {
+        mul[c] = fMul[i00*3+c]*w00 + fMul[i01*3+c]*w01 + fMul[i10*3+c]*w10 + fMul[i11*3+c]*w11;
+        add[c] = fAdd[i00*3+c]*w00 + fAdd[i01*3+c]*w01 + fAdd[i10*3+c]*w10 + fAdd[i11*3+c]*w11;
+    }
+    float z = depthBuf[i00];
+    if (depthBuf[i01] < z) z = depthBuf[i01];
+    if (depthBuf[i10] < z) z = depthBuf[i10];
+    if (depthBuf[i11] < z) z = depthBuf[i11];
+    return z;
+}
+
+// ================================================================ 合成
+static void composite() {
+    memcpy(px.data(), bgOut.data(), (size_t)FW * FH * 4);
+    // 触る必要のある矩形 = ガラス ∪ 流体
+    int x0 = FW, x1 = -1, y0 = FH, y1 = -1;
+    if (gbX1 >= gbX0) { x0 = gbX0; x1 = gbX1; y0 = gbY0; y1 = gbY1; }
+    if (bbX1 >= bbX0) {
+        int a0 = bbX0 * RS - RS - 2, a1 = bbX1 * RS + RS + 2;
+        int b0 = bbY0 * RS - RS - 2, b1 = bbY1 * RS + RS + 2;
+        if (a0 < x0) x0 = a0; if (a1 > x1) x1 = a1;
+        if (b0 < y0) y0 = b0; if (b1 > y1) y1 = b1;
+    }
+    if (x1 < x0) return;
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+    if (x1 > FW - 1) x1 = FW - 1; if (y1 > FH - 1) y1 = FH - 1;
+    const float invRS = 1.0f / RS;
+    const bool glassOnly = (p_mode == 6);
+
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            size_t o = (size_t)y * FW + x;
+            float br, bg, bb; unpackc(bgClean[o], br, bg, bb, 1.0f);
+            float baseR = br, baseG = bg, baseB = bb;
+            float gd = BIG;
+            int gc = gCov[o];
+            if (gc) {
+                gd = gDep[o];
+                float ir, ig, ib; unpackc(gBackP[o], ir, ig, ib, 1.0f);
+                // ★キャビティを通らなかった画素（＝台座を抜けた光線）でも、ずらさずに
+                //   一度は水を探す。そうしないと、見下ろしたときに台座に重なる部分の
+                //   水がごっそり抜けて、底に丸い穴が空いたように見える。
+                if (!glassOnly) {
+                    int ofx = gCav[o] ? gOff[o*2] : 0, ofy = gCav[o] ? gOff[o*2+1] : 0;
+                    float sx = (x + 0.5f + ofx) * invRS, sy = (y + 0.5f + ofy) * invRS;
+                    if (sx > 0 && sy > 0 && sx < RW && sy < RH) {
+                        float m[3], a[3];
+                        float fz = fluid_tap(sx, sy, m, a);
+                        if (fz < BIG && fz > gd) {
+                            ir = a[0] + m[0] * ir; ig = a[1] + m[1] * ig; ib = a[2] + m[2] * ib;
+                        }
+                    }
+                }
+                float ar, ag, ab, mr, mg, mb;
+                unpackc(gAddP[o], ar, ag, ab, ADD_SCALE);
+                unpackc(gMulP[o], mr, mg, mb, 1.0f);
+                float cr = ar + mr * ir, cg = ag + mg * ig, cb = ab + mb * ib;
+                float t = gc * (1.0f / 255.0f);
+                baseR = br + (cr - br) * t; baseG = bg + (cg - bg) * t; baseB = bb + (cb - bb) * t;
+            }
+            if (!glassOnly) {
+                float m[3], a[3];
+                float fz = fluid_tap((x + 0.5f) * invRS, (y + 0.5f) * invRS, m, a);
+                if (fz < BIG && fz < gd) {
+                    baseR = a[0] + m[0] * baseR; baseG = a[1] + m[1] * baseG; baseB = a[2] + m[2] * baseB;
+                }
+            }
+            int gn = grain_at(x, y);
+            px[o] = rgb(cl255(clampf(baseR, 0, 1) * 255 + gn),
+                        cl255(clampf(baseG, 0, 1) * 255 + gn),
+                        cl255(clampf(baseB, 0, 1) * 255 + gn));
+        }
+    }
+}
+
+static void draw_points() {
+    memcpy(px.data(), bgOut.data(), (size_t)FW * FH * 4);
+    for (const Par& q : pars) {
+        float sx, sy, dep;
+        if (!project(q.x, q.y, q.z, sx, sy, dep)) continue;
+        int ix = (int)sx, iy = (int)sy;
+        if (ix < 0 || iy < 0 || ix >= FW || iy >= FH) continue;
+        float t = clampf(q.foam, 0, 1);
+        px[(size_t)iy * FW + ix] = rgb((int)(90 + 165 * t), (int)(150 + 105 * t), 240);
+    }
+}
+
+static double tSim = 0, tDepth = 0, tFilt = 0, tShade = 0, tComp = 0;
+static inline double nowms() {
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now().time_since_epoch()).count();
+}
+static void render_frame() {
+    if (bakeDirty) bake_all();
+    if (p_mode == 5) { draw_points(); return; }
+    double a = nowms(); pass_depth();
+    double b = nowms(); filter_depth(); blur_tw(thickBuf, thickTmp, 6); blur_tw(foamBuf, foamTmp, 5);
+    double c = nowms(); shade_fluid();
+    double d = nowms(); composite();
+    tDepth += b - a; tFilt += c - b; tShade += d - c; tComp += nowms() - d;
+}
+
+// ================================================================ 場面
+static void settle(int substeps) {
+    float keep = DYN_VISC;
+    DYN_VISC = 1.5f;
+    for (int i = 0; i < substeps; ++i) step_once();
+    DYN_VISC = keep;
+    for (Par& q : pars) { q.vx = q.vy = q.vz = 0.0f; q.foam = 0.0f; for (int i = 0; i < 9; ++i) q.C[i] = 0.0f; }
+}
+// 水位 frac までキャビティを埋める
+static void prefill(float frac) {
+    pars.clear();
+    if (frac <= 0.001f) return;
+    float y0 = g_floorY(), yTop = y0 + frac * (g_rimY() - y0);
+    for (float j = y0 + 0.4f; j < yTop && (int)pars.size() < maxN; j += SPACING) {
+        float R = prof_Ri(j) - 0.6f;
+        for (float i = -R; i <= R && (int)pars.size() < maxN; i += SPACING)
+            for (float k = -R; k <= R && (int)pars.size() < maxN; k += SPACING) {
+                if (i * i + k * k > R * R) continue;
+                float jit = SPACING * rnd();
+                Par q{};
+                q.x = G_CX + i + jit; q.y = j + jit; q.z = G_CZ + k + jit;
+                pars.push_back(q);
+            }
+    }
+    settle(80);
+}
+
+// ================================================================ ABI
+extern "C" {
+
+KEEP void sim_reset();
+KEEP int sim_w() { return FW; }
+KEEP int sim_h() { return FH; }
+
+static int p_scene = 0;
+
+static void set_level(int lv) {
+    if (lv < 0) lv = 0; if (lv > 6) lv = 6;
+    p_level = lv;
+    G_RMAX = LV_RMAX[lv];
+    G_H    = 3.30f * G_RMAX;
+    G_INVH = 1.0f / G_H;
+    G_WTOP = 0.055f * G_RMAX;
+    G_FLOOR= 0.135f * G_H;
+    G_Y0   = 2.0f;
+    GX = GZ = (int)ceilf(2.0f * G_RMAX) + 5;
+    GY = (int)ceilf(G_Y0 + 1.22f * G_H) + 3;
+    G_CX = GX * 0.5f; G_CZ = GZ * 0.5f;
+    G_YS0 = G_Y0 + G_FLOOR * 0.5f;
+    G_YS1 = G_Y0 + G_H - 0.5f * prof_w(G_Y0 + G_H);
+    // パント: 高さ 0.42·台座厚、口径 0.74·底半径 の球冠。球の半径は (a²+h²)/(2h)。
+    { float a = 0.74f * prof_Ro(G_Y0), h = 0.42f * G_FLOOR;
+      PUNT_R = (a * a + h * h) / (2.0f * h); PUNT_CY = G_Y0 - h + PUNT_R; }
+    // ★時間刻みも相似則で。長さが s 倍なら速度は √s 倍になるので、
+    //   dt をそのままにすると 1 ステップで進むマス数が増えて MPM が破綻する。
+    //   dt を 1/√s、サブステップを s 倍にすると、1フレームで進む「見た目の時間」が
+    //   どのレベルでも同じになる（＝同じフレーム番号で同じ絵になる）。
+    { float T = sqrtf(G_RMAX / 13.5f);
+      DT = 0.20f / T;
+      SUBSTEP = (int)ceilf(2.0f * T * T); if (SUBSTEP < 1) SUBSTEP = 1; }
+    camR  = 3.38f * G_H;
+    // 背景シリンダはカメラより外に置く（カメラが中に入っているほうが素直）。
+    BK_R  = 4.20f * G_H;
+    GLOW_Y = G_Y0 + 0.60f * G_H;
+    // ★写真の減り方から逆算した芯の σ（背景シリンダ上の距離に直したもの）。
+    // 画面上 350px（960 幅）を、背景シリンダまでの距離 (camR + BK_R) でワールドに直す。
+    { float sx = 1.733f * G_H, sy = 1.733f * G_H; GLOW_ISX = 1.0f / (sx * sx); GLOW_ISY = 1.0f / (sy * sy); }
+    maxN = (int)(cav_volume_to(g_rimY()) * REST_DENS * 1.06f);
+}
+
+KEEP void sim_reset() {
+    grid.assign((size_t)GX * GY * GZ * 4, 0.0f);
+    build_wall_lut();
+    setup_camera();
+    pourPhase = 0.0f;
+    p_pouring = (p_scene != 2);
+    if (p_scene == 1) prefill(p_fill * 0.55f);
+    else if (p_scene == 2) prefill(p_fill);
+    else pars.clear();
+    update_volume();
+    bakeDirty = true;
+    frameNo = 0;
+}
+
+KEEP int sim_init(int seed, int) {
+    if (seed == 0) {
+        uint64_t t = (uint64_t)std::chrono::system_clock::now().time_since_epoch().count();
+        seed = (int)(t ^ (t >> 32));
+    }
+    rng = (uint32_t)seed | 1u;
+    for (int i = 0; i < 8; ++i) rnd();
+    build_luts();
+    build_grain();
+    px.assign((size_t)FW * FH, 0);
+    depthBuf.assign((size_t)FW * FH, BIG);
+    tmpBuf.assign((size_t)FW * FH, 0.0f);
+    thickBuf.assign((size_t)TW * THH, 0.0f);
+    thickTmp.assign((size_t)TW * THH, 0.0f);
+    foamBuf.assign((size_t)TW * THH, 0.0f);
+    foamTmp.assign((size_t)TW * THH, 0.0f);
+    fMul.assign((size_t)FW * FH * 3, 1.0f);
+    fAdd.assign((size_t)FW * FH * 3, 0.0f);
+    set_level(p_level);
+    sim_reset();
+    return 1;
+}
+
+KEEP void sim_set(int id, double v) {
+    switch (id) {
+    case 0: STIFFNESS = (float)v; break;
+    case 1: GRAV = (float)v; break;
+    case 2: SUBSTEP = (int)(v + 0.5); break;
+    case 3: camAz = (float)v * 0.0174532925f; setup_camera(); bakeDirty = true; break;
+    case 4: camEl = (float)v * 0.0174532925f; setup_camera(); bakeDirty = true; break;
+    case 5: camR = (float)v; setup_camera(); bakeDirty = true; break;
+    case 6: p_radius = (float)v; break;
+    case 7: p_absorb = (float)v; break;
+    case 8: p_smooth = (float)v; break;
+    case 9: p_mode = (int)(v + 0.5); break;
+    case 10: { int lv = (int)(v + 0.5); if (lv != p_level) { set_level(lv); sim_reset(); } break; }
+    case 11: DYN_VISC = (float)v; break;
+    case 12: p_pour = clampf((float)v, 0.2f, 3.0f); break;
+    case 13: p_hud = v > 0.5 ? 1 : 0; break;
+    case 14: set_rs((int)(v + 0.5)); break;
+    case 15: p_fill = clampf((float)v, 0.0f, 0.95f); break;
+    case 16: p_pouring = v > 0.5; break;
+    case 17: p_foam = (float)v; break;
+    default: break;
+    }
+}
+
+KEEP void sim_action(int id) {
+    if (id >= 0 && id <= 2) { p_scene = id; sim_reset(); }
+    else if (id == 3) { pars.clear(); update_volume(); }        // 空にする
+}
+
+KEEP double sim_get(int id) {
+    switch (id) {
+    case 0: return (double)pars.size();
+    case 1: return (double)frameNo;
+    case 2: return (double)p_level;
+    case 3: return (double)waterLevel;
+    case 4: return (double)maxN;
+    case 5: return (double)camR;
+    case 6: return (double)(p_pouring && waterLevel < p_fill ? 1 : 0);
+    case 7: return tBake;
+    case 8: return (double)SUBSTEP;   // レベルを変えると C 側で引き直すので JS から読み戻す
+    default: return 0;
+    }
+}
+
+// 画面をクリックしたら、そこの水を叩く。
+KEEP void sim_click(double fx, double fy) {
+    int x = (int)(fx / RS), y = (int)(fy / RS);
+    if (x < 0 || y < 0 || x >= RW || y >= RH) return;
+    float z = depthBuf[(size_t)y * RW + x];
+    if (z >= BIG) return;
+    float ex, ey, ez; eye_pos(x, y, z, ex, ey, ez);
+    float wy_ = cpit * ey - spit * ez, cz_ = spit * ey + cpit * ez;
+    float wx_ = cyaw * ex + syaw * cz_, wz_ = -syaw * ex + cyaw * cz_;
+    float px_ = camX + wx_, py_ = camY + wy_, pz_ = camZ + wz_;
+    float dirx, diry, dirz; ray_full((float)fx, (float)fy, dirx, diry, dirz);
+    const float R = 0.55f * G_RMAX, S = 7.0f;
+    for (Par& q : pars) {
+        float dx = q.x - px_, dy = q.y - py_, dz = q.z - pz_;
+        float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > R * R) continue;
+        float w = 1.0f - sqrtf(d2) / R;
+        q.vx += S * w * dirx; q.vy += S * w * diry; q.vz += S * w * dirz;
+    }
+}
+
+KEEP void sim_step(int n) {
+    double a = nowms();
+    for (int f = 0; f < n; ++f) {
+        if ((frameNo & 7) == 0) sort_particles();
+        for (int s = 0; s < SUBSTEP; ++s) { emit_pour(DT); step_once(); }
+        if ((frameNo & 15) == 3) reap();
+        frameNo++;
+    }
+    update_volume();
+    tSim += nowms() - a;
+    render_frame();
+}
+
+KEEP uint32_t* sim_render() {
+    if (p_hud) {
+        char buf[192];
+        Olivec_Canvas oc = olivec_canvas(px.data(), FW, FH, FW);
+        snprintf(buf, sizeof buf, "GLASS  MLS-MPM %zu  water %.0f%%  %s",
+                 pars.size(), waterLevel * 100.0f,
+                 (p_pouring && waterLevel < p_fill) ? "pouring" : "-");
+        olivec_text(oc, buf, 14, 12, olivec_default_font, 2, rgb(150, 170, 205));
+    }
+    return px.data();
+}
+
+}  // extern "C"
+
+// ================================================================ ネイティブ自己テスト
+#ifndef __EMSCRIPTEN__
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+#include <cstdio>
+int main(int argc, char** argv) {
+    int frames = argc > 1 ? atoi(argv[1]) : 200;
+    const char* out = argc > 2 ? argv[2] : "glass.png";
+    if (const char* e = getenv("LEVEL")) p_level = atoi(e);
+    if (const char* e = getenv("SCENE")) p_scene = atoi(e);
+    if (const char* e = getenv("FILL"))  p_fill = (float)atof(e);
+    sim_init(12345, 0);
+    if (const char* e = getenv("SUB"))    sim_set(2, atof(e));
+    if (const char* e = getenv("STIFF"))  sim_set(0, atof(e));
+    if (const char* e = getenv("FILLV"))  sim_set(15, atof(e));
+    if (const char* e = getenv("AZ"))     sim_set(3, atof(e));
+    if (const char* e = getenv("EL"))     sim_set(4, atof(e));
+    if (const char* e = getenv("DIST"))   sim_set(5, atof(e));
+    if (const char* e = getenv("RADIUS")) sim_set(6, atof(e));
+    if (const char* e = getenv("ABSORB")) sim_set(7, atof(e));
+    if (const char* e = getenv("SMOOTH")) sim_set(8, atof(e));
+    if (const char* e = getenv("MODE"))   sim_set(9, atof(e));
+    if (const char* e = getenv("VISC"))   sim_set(11, atof(e));
+    if (const char* e = getenv("POUR"))   sim_set(12, atof(e));
+    if (const char* e = getenv("RS"))     sim_set(14, atof(e));
+    if (const char* e = getenv("FOAM"))   sim_set(17, atof(e));
+    if (const char* e = getenv("HUD"))    sim_set(13, atof(e));
+    auto t0 = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < frames; ++i) sim_step(1);
+    auto t1 = std::chrono::high_resolution_clock::now();
+    double ms = frames ? std::chrono::duration<double, std::milli>(t1 - t0).count() / frames : 0;
+    sim_render();
+    std::vector<uint8_t> b((size_t)FW * FH * 3);
+    for (int i = 0; i < FW * FH; ++i) {
+        uint32_t c = px[i];
+        b[(size_t)i*3+0] = c & 0xFF; b[(size_t)i*3+1] = (c >> 8) & 0xFF; b[(size_t)i*3+2] = (c >> 16) & 0xFF;
+    }
+    stbi_write_png(out, FW, FH, 3, b.data(), FW * 3);
+    double ds = 0, dmin = 1e9, dmax = -1e9, vmax = 0, fmax = 0;
+    for (const Par& q : pars) {
+        ds += q.dens; if (q.dens < dmin) dmin = q.dens; if (q.dens > dmax) dmax = q.dens;
+        float v = sqrtf(q.vx*q.vx + q.vy*q.vy + q.vz*q.vz); if (v > vmax) vmax = v;
+        if (q.foam > fmax) fmax = q.foam;
+    }
+    size_t n = pars.size() ? pars.size() : 1;
+    printf("%s  particles=%zu/%d  %.1f ms/frame (%d substeps)  grid %dx%dx%d\n",
+           out, pars.size(), maxN, ms, SUBSTEP, GX, GY, GZ);
+    printf("     glass: Rmax=%.1f H=%.1f floor=%.1f wtop=%.2f | cam dist=%.0f el=%.0f | bake %.0f ms\n",
+           G_RMAX, G_H, G_FLOOR, G_WTOP, camR, camEl / 0.0174532925f, tBake);
+    printf("     density mean=%.2f min=%.2f max=%.2f (rest %.1f) | vmax=%.2f foammax=%.2f | water %.0f%% | filt<=%d px\n",
+           ds / n, dmin, dmax, REST_DENS, vmax, fmax, waterLevel * 100.0f, filt_size_max);
+    printf("     naiwake/frame: MPM %.1f  depth %.1f  filter %.1f  shade %.1f  composite %.1f ms  drawn %ld\n",
+           tSim / (frames?frames:1), tDepth / (frames?frames:1), tFilt / (frames?frames:1),
+           tShade / (frames?frames:1), tComp / (frames?frames:1), dbgDrawn);
+    return 0;
+}
+#endif
