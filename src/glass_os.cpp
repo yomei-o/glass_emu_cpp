@@ -175,6 +175,12 @@ static inline bool cav_inside(float x, float y, float z) {
     return dx * dx + dz * dz < prof_Ri(y) * prof_Ri(y);
 }
 
+// 物理スケール（実体は下の「物理スケール」節。表面張力より前で使うのでここに置く）
+static float GLASS_CC    = 180.0f;    // グラスの容量。ここが物差しの原点
+static float MM_PER_CELL = 1.766f;    // 1マスの長さ
+static float MS_PER_TU   = 7.35f;     // 1時間単位
+
+
 // ---------------------------------------------------------------- 格子
 static int GX = 27, GY = 48, GZ = 27;
 static std::vector<float> grid;
@@ -258,6 +264,67 @@ static inline void bspline(float p, int& c, float w[3], float& d) {
     w[2] = 0.5f * (0.5f + d) * (0.5f + d);
 }
 
+// ================================================================ 表面張力（CSF）
+// ★写真（Blender の物理シミュレーション）にあって、こちらに無かったのがこれ。
+//   表面張力が無いと、薄いリボンは伸びる前に **粒に散る**。雫も丸くならない。
+//   写真の「ちぎれずに伸びる薄い膜」と「丸い雫」はこの項が作っている。
+//
+//   Brackbill らの CSF（Continuum Surface Force）をそのまま:
+//     色場 c = m / rest,  法線 n = ∇c/|∇c|,  曲率 κ = −∇·n
+//     体積あたりの力 f = γ·κ·n·|∇c|      → 加速度 a = f/ρ
+//
+//   γ は測って決める。表面張力が重力に勝つ長さ（毛細管長）は
+//     λ = √(γ/ρg) = √(0.072/(1000·9.81)) = 2.71 mm
+//   これをマスに直して λ² · rest · g を γ にすれば、実物と同じ Bond 数になる。
+//   lv3（1マス = 1.77mm）なら λ = 1.53 マス、γ = 2.8。
+//   ★つまり「1.5 マスより細い構造は表面張力が支配する」。格子で解ける限界と
+//     ちょうど同じなので、この項は **解けない細かさを丸めて雫にする** 働きをする。
+static std::vector<float> nrmGrid;      // (nx, ny, nz, |∇c|)
+static float p_tension = 1.0f;          // 倍率（0 で切れる）
+static float gammaSim = 0.0f;
+
+static void calc_tension() {
+    float lambda = 2.71f / MM_PER_CELL;                 // 毛細管長 [マス]
+    gammaSim = lambda * lambda * REST_DENS * GRAV * p_tension;
+}
+
+// P2G1 のあと（質量が確定したあと）に呼ぶ。
+static void surface_normals() {
+    const int NC = GX * GY * GZ;
+    if ((int)nrmGrid.size() != NC * 4) nrmGrid.assign((size_t)NC * 4, 0.0f);
+    const float inv = 1.0f / REST_DENS;
+    for (int k = 1; k < GZ - 1; ++k)
+        for (int j = 1; j < GY - 1; ++j) {
+            const float* mrow = &grid[gidx(0, j, k)];
+            float* nrow = &nrmGrid[(size_t)((k * GY + j) * GX) * 4];
+            for (int i = 1; i < GX - 1; ++i) {
+                float gx = (mrow[(i + 1) * 4 + 3] - mrow[(i - 1) * 4 + 3]) * 0.5f * inv;
+                float gy = (grid[gidx(i, j + 1, k) + 3] - grid[gidx(i, j - 1, k) + 3]) * 0.5f * inv;
+                float gz = (grid[gidx(i, j, k + 1) + 3] - grid[gidx(i, j, k - 1) + 3]) * 0.5f * inv;
+                float l = sqrtf(gx * gx + gy * gy + gz * gz);
+                float* n = &nrow[i * 4];
+                if (l > 1e-4f) { n[0] = gx / l; n[1] = gy / l; n[2] = gz / l; n[3] = l; }
+                else { n[0] = n[1] = n[2] = 0.0f; n[3] = 0.0f; }
+            }
+        }
+}
+
+// κ = −∇·n を中心差分で出し、加速度に直す。updateGrid の中から呼ぶ。
+static inline float tension_accel(int i, int j, int k, float m, float& ax, float& ay, float& az) {
+    if (i < 2 || j < 2 || k < 2 || i > GX - 3 || j > GY - 3 || k > GZ - 3) { ax = ay = az = 0; return 0; }
+    const float* n = &nrmGrid[(size_t)((k * GY + j) * GX + i) * 4];
+    if (n[3] < 1e-3f) { ax = ay = az = 0; return 0; }
+    size_t s1 = 4, s2 = (size_t)GX * 4, s3 = (size_t)GX * GY * 4;
+    float div = (n[s1] - n[-(long)s1]) * 0.5f
+              + (n[s2 + 1] - n[-(long)s2 + 1]) * 0.5f
+              + (n[s3 + 2] - n[-(long)s3 + 2]) * 0.5f;
+    float kappa = -div;
+    float rho = m > 0.5f ? m : 0.5f;
+    float f = gammaSim * kappa * n[3] / rho;
+    ax = f * n[0]; ay = f * n[1]; az = f * n[2];
+    return f;
+}
+
 static void step_once() {
     const size_t N = pars.size();
     std::fill(grid.begin(), grid.end(), 0.0f);
@@ -287,6 +354,9 @@ static void step_once() {
             }
         }
     }
+
+    // ---- 表面張力の法線（質量が確定したここで作る）----
+    if (gammaSim > 0.0f) surface_normals();
 
     // ---- P2G 2: 密度 → Tait（負圧は捨てる）→ 応力 ----
     for (size_t p = 0; p < N; ++p) {
@@ -367,6 +437,17 @@ static void step_once() {
                 if (m <= 0.0f) { g[0] = g[1] = g[2] = 0.0f; continue; }
                 float inv = 1.0f / m;
                 float vx = g[0] * inv, vy = g[1] * inv - gdt, vz = g[2] * inv;
+
+                // 表面張力。1ステップで動かせる量に上限を付ける（CSF は低解像度だと暴れる）
+                if (gammaSim > 0.0f) {
+                    float ax, ay, az;
+                    tension_accel(i, j, k, m, ax, ay, az);
+                    float dvx = ax * DT, dvy = ay * DT, dvz = az * DT;
+                    float l2 = dvx * dvx + dvy * dvy + dvz * dvz;
+                    const float LIM = 0.30f;
+                    if (l2 > LIM * LIM) { float s2 = LIM / sqrtf(l2); dvx *= s2; dvy *= s2; dvz *= s2; }
+                    vx += dvx; vy += dvy; vz += dvz;
+                }
 
                 // 格子の外周（安全網。ここを抜けると配列外になる）
                 if (i < 2 || i > GX - 3) vx = 0.0f;
@@ -490,10 +571,49 @@ static void step_once() {
     }
 }
 
+// カメラの向きから決まる水平方向。注ぐ向きに使うのでカメラより前に置く。
+static float gRx = 1.0f, gRz = 0.0f;   // 画面の右にあたるワールド水平方向
+
+// ================================================================ 物理スケール
+// ★ここまでの計算は本家 webgpu-ocean の流儀で **全部無次元**（格子1マス = 1、重力 0.3）。
+//   海ならそれで困らない。だが「180cc のコップの水がこんなに波立つのか？」は
+//   無次元のままでは判定できない。**グラスの容量を決めると全部の単位が決まる。**
+//
+//     キャビティ体積 [マス³] と 180cc から   1マス = 1.766 mm
+//     重力 0.3 マス/tu² = 9806.65 mm/s² から  1tu  = 7.35 ms
+//     → グラスは 高さ 96mm・外径 58mm。ふつうのタンブラー。
+//
+//   この物差しで最初の版を測ったら、注ぎ口が **直径 7.7mm・2.0 m/s・95 cc/s**
+//   ＝ 蛇口全開で、180cc を 1.9 秒で入れていた。跳ねて当たり前だった。
+//   （ピッチャーからゆっくり注ぐのは 20〜40 cc/s・0.5〜1.0 m/s）
+//
+//   ★おまけに、こう書くとレベル間の相似則が **自動で** 揃う。
+//     手で書いていた T = √(Rmax/13.5) は要らなくなった（速さを m/s で与えれば、
+//     マスに直す時に MM_PER_CELL と MS_PER_TU が同じ比を持ち込んでくれる）。
+static float cav_volume_to(float y);
+static void calc_tension();
+static void calc_scale() {
+    float volCells = cav_volume_to(g_rimY());
+    if (volCells < 1e-3f) return;
+    MM_PER_CELL = cbrtf(GLASS_CC * 1000.0f / volCells);         // 1cc = 1000mm³
+    MS_PER_TU   = sqrtf(GRAV * MM_PER_CELL / 9806.65f) * 1000.0f;
+    calc_tension();
+}
+static inline float cells_per_tu_from_ms(float v_ms) {          // m/s → マス/tu
+    return v_ms * MS_PER_TU / MM_PER_CELL;                      // (mm/ms)·(ms/tu)/(mm/マス)
+}
+static inline float ms_from_cells_per_tu(float v) { return v * MM_PER_CELL / MS_PER_TU; }
+
 // ================================================================ 注ぐ
-static float p_pour = 1.0f;      // 勢いの倍率
-static float p_fill = 0.55f;     // 目標水位（キャビティ高さに対する比）
-static float POUR_V = 6.0f;      // 出口の速度
+// ★注ぎ口は物理量で持つ。既定はピッチャーからふつうに注ぐくらい。
+//   （蛇口全開は 100〜200 cc/s。以前の既定は知らないうちに 95 cc/s だった）
+static float p_flow  = 30.0f;    // 流量 [cc/s]
+static float p_spout = 0.80f;    // 注ぎ口の速さ [m/s]
+// ★写真は **斜めに注いでいる**。フレーム上端で軸から −10mm、着水点は軸の +4mm、
+//   落差 78mm。落下中の速さの変化まで入れて逆算すると、水平成分は 0.21 m/s、
+//   鉛直から 15°。まっすぐ落とすと写真の「斜めに入ってくる縄」にならない。
+static float p_tilt  = 15.0f;    // 注ぐ角度 [°]（鉛直から、画面の右向き）
+static float p_fill  = 0.50f;    // 目標水位（キャビティ高さに対する比）
 static float pourPhase = 0.0f;
 static bool  p_pouring = true;
 
@@ -518,15 +638,19 @@ static void emit_pour(float dtSub) {
     if (waterLevel >= p_fill) return;
     if ((int)pars.size() >= maxN) return;
 
-    // ★ここは **相似則** で書く。レベルを上げると長さが全部 s 倍になるが、
-    //   重力は変わらないので、速度は √s 倍・時間は √s 倍でないと同じ絵にならない
-    //   （Froude 数を揃える）。最初これを忘れて注ぐ速さだけ固定にしていたら、
-    //   細かいレベルほど **横速度が相対的に大きくなって縄が噴霧に散った**。
-    //   基準は lv2（Rmax = 13.5）。
-    const float T   = sqrtf(G_RMAX / 13.5f);         // 時間・速度のスケール
-    const float v0  = POUR_V * T * sqrtf(p_pour);    // 出口の速さ
-    const float r0  = 0.105f * G_RMAX * sqrtf(p_pour);
-    const float rateW = 1.25f / T;                   // 揺れの角速度
+    // ★注ぎ口は **物理量で** 与える。流量 [cc/s] と 注ぎ口の速さ [m/s]。
+    //   口径はこの2つから決まる:  面積 = 流量/速さ,  r0 = √(面積/π)
+    //   以前は「勢い」という無次元の倍率で持っていて、気づかないうちに
+    //   95 cc/s・2.0 m/s（＝蛇口全開）を既定にしていた。
+    //   こう書くと相似則も自動で揃う。m/s をマス/tu に直す時、MM_PER_CELL と
+    //   MS_PER_TU が √(長さ) の比をそのまま持ち込んでくれるので、
+    //   手で書いていた T = √(Rmax/13.5) は要らない。
+    const float v0  = cells_per_tu_from_ms(p_spout);            // マス/tu
+    float areaMM2   = (p_flow * 1000.0f) / (p_spout * 1000.0f); // mm³/s ÷ mm/s
+    float r0        = sqrtf(areaMM2 / 3.14159265f) / MM_PER_CELL;
+    if (r0 < 0.9f) r0 = 0.9f;                        // これ以下は格子が見てくれない
+    // 揺れの角速度も物理で。実際の手の揺れは 1〜2 Hz くらい。
+    const float rateW = 1.6f * MS_PER_TU * 0.001f * 6.2831853f;  // [rad/tu]
     const float wob = 0.14f * v0 / rateW;            // 横速度が v0 の 14% になる振幅
 
     float a1 = pourPhase * rateW, a2 = pourPhase * (0.63f * rateW);
@@ -541,6 +665,15 @@ static void emit_pour(float dtSub) {
     int n = (int)carry; carry -= n;
 
     float ey = GY - 2.5f;
+    // 斜めに注ぐ。着水点が軸に来るように、出口を手前（画面の左）へずらす。
+    //   落下時間 t = (√(v0²+2gh) − v0)/g,  ずらす量 = −vh·t
+    const float vh = v0 * tanf(p_tilt * 0.0174532925f);
+    float ysurf = g_floorY() + waterLevel * (g_rimY() - g_floorY());
+    float hfall = ey - ysurf; if (hfall < 1.0f) hfall = 1.0f;
+    float tf = (sqrtf(v0 * v0 + 2.0f * GRAV * hfall) - v0) / GRAV;
+    float aim = -vh * tf;
+    ox += aim * gRx + 0.0f; oz += aim * gRz;
+    vox += vh * gRx; voz += vh * gRz;
     // 出口の渦。縁での接線速度が v0 の 10% になるようにする（これも相似則）。
     const float swirl = 0.10f * v0 / r0;
     for (int i = 0; i < n && (int)pars.size() < maxN; ++i) {
@@ -646,6 +779,8 @@ static void setup_camera() {
     cpit = cosf(camEl); spit = sinf(camEl);
     // 発光はいつもカメラの真後ろ（逆光）。方位を回しても写真の光り方が保たれる。
     gsx = -sinf(camAz); gsz = cosf(camAz);
+    // 画面の右方向。sx は cos(az)·dx + sin(az)·dz で増えるので、これがそのまま右。
+    gRx = cosf(camAz);  gRz = sinf(camAz);
 }
 
 static inline bool project(float x, float y, float z, float& sx, float& sy, float& depth) {
@@ -926,7 +1061,9 @@ static void trace_glass(float ox, float oy, float oz, float dx, float dy, float 
 }
 
 // ================================================================ 焼いたバッファ
-static std::vector<uint32_t> bgClean;    // 合成に使う背景（グレイン無し）
+static std::vector<uint32_t> bgClean;    // 背景だけ（グレイン無し）
+static std::vector<uint32_t> noFluid;    // ★背景＋ガラス＝「水を除いた絵」（グレイン無し）
+                                         //   水の屈折先はこれを画面上でずらして引く
 static std::vector<uint32_t> bgOut;      // ガラスも流体も無い画素はこれをそのまま使う
 static std::vector<uint8_t>  gCov, gCav;
 static std::vector<float>    gDep;
@@ -1144,6 +1281,8 @@ static void bake_table_reflection() {
         }
 }
 
+static void bake_no_fluid();
+
 static bool bakeDirty = true;
 static void bake_all() {
     double t = std::chrono::duration<double, std::milli>(
@@ -1151,6 +1290,7 @@ static void bake_all() {
     bake_background();
     bake_glass();
     bake_table_reflection();
+    bake_no_fluid();
     tBake = std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now().time_since_epoch()).count() - t;
     bakeDirty = false;
@@ -1162,7 +1302,8 @@ static std::vector<uint32_t> px;
 static std::vector<float> depthBuf, tmpBuf;
 static std::vector<float> thickBuf, thickTmp;
 static std::vector<float> foamBuf, foamTmp;
-static std::vector<float> fMul, fAdd;      // 3 * RW*RH (fMul = 1-alpha, fAdd = 前乗算した色)
+static std::vector<float> fMul, fAdd;      // 3 * RW*RH（fMul = 後ろの透け方、fAdd = 反射・泡・鏡面）
+static std::vector<int16_t> fOff;          // 2 * RW*RH（屈折で背景をずらす量。full-res 画素）
 static const float BIG = 1e9f;
 
 static int RS = 1;
@@ -1374,6 +1515,7 @@ static void shade_fluid() {
     const size_t NRS = (size_t)RW * RH;
     std::fill(fMul.begin(), fMul.begin() + NRS * 3, 1.0f);
     std::fill(fAdd.begin(), fAdd.begin() + NRS * 3, 0.0f);
+    std::fill(fOff.begin(), fOff.begin() + NRS * 2, (int16_t)0);
     if (bbX1 < bbX0 || bbY1 < bbY0) return;
     int sy0 = bbY0 - 2, sy1 = bbY1 + 2, sx0 = bbX0 - 2, sx1 = bbX1 + 2;
     if (sy0 < 0) sy0 = 0; if (sx0 < 0) sx0 = 0;
@@ -1450,27 +1592,44 @@ static void shade_fluid() {
             // webgpu-ocean は「屈折の先は真後ろの平らな灰」で済ませている。海面ならそれでいい。
             // ここは **逆光** で、しかも飛沫の面はあらゆる向きを向いている。真後ろを引くと
             // 飛沫まで背景の明るさになって、白いモヤになる。
-            // 写真の飛沫は (37,42,64) ＝ **暗い**。曲がった水面が拾っているのは、明るい
-            // ソフトボックスではなく **横や手前の暗がり** だから。
-            // だから屈折方向でシーンを引き直す。これだけで飛沫が「逆光の影」になる。
-            float rr_, rg_, rb_;
+            //
+            // ★一度、屈折方向で手続きの背景を直接引くようにしたら、今度は
+            //   **水が白い塊に見えた**。手続きの背景はなめらかなので、どの画素も
+            //   だいたい同じ明るさになり、水の向こうに何も見えなくなるからだ。
+            //   180cc の水はほとんど透明で、向こう側のガラスや台座が透けて見えるはず。
+            //   なので「屈折の向きに **画面をずらして**、焼いてある“水を除いた絵”を引く」。
+            //   ずれが小さければガラスの構造がそのまま透け、ずれが大きければ
+            //   （＝飛沫のように面が暴れていれば）画面の外れの暗い所を拾って暗くなる。
+            float txd, tyd, tzd;
             {
                 const float eta = 1.0f / 1.333f;
                 float k2 = 1.0f - eta * eta * (1.0f - ct * ct);
-                float tx, ty, tz;
-                if (k2 < 0.0f) { tx = vx - 2 * dot * wx_; ty = vy - 2 * dot * wy_; tz = vz - 2 * dot * wz_; }
+                if (k2 < 0.0f) { txd = vx - 2 * dot * wx_; tyd = vy - 2 * dot * wy_; tzd = vz - 2 * dot * wz_; }
                 else {
                     float f2 = eta * ct - sqrtf(k2);
-                    tx = eta * vx + f2 * wx_; ty = eta * vy + f2 * wy_; tz = eta * vz + f2 * wz_;
+                    txd = eta * vx + f2 * wx_; tyd = eta * vy + f2 * wy_; tzd = eta * vz + f2 * wz_;
                 }
-                scene_color(wpx, wpy, wpz, tx, ty, tz, rr_, rg_, rb_);
+            }
+            // 水の中を進む距離。厚みバッファから逆算する（実測で 1 に対しておよそ 8 マス）。
+            float thick = samp_tw(thickBuf, x, y);
+            {
+                float L = thick * 8.0f;
+                if (L > 3.0f * G_RMAX) L = 3.0f * G_RMAX;
+                float sx2, sy2, dep2, ox2, oy2, od2;
+                if (project(wpx + txd * L, wpy + tyd * L, wpz + tzd * L, sx2, sy2, dep2)
+                 && project(wpx, wpy, wpz, ox2, oy2, od2)) {
+                    int dxp = (int)lrintf(sx2 - ox2), dyp = (int)lrintf(sy2 - oy2);
+                    if (dxp < -900) dxp = -900; if (dxp > 900) dxp = 900;
+                    if (dyp < -900) dyp = -900; if (dyp > 900) dyp = 900;
+                    fOff[o*2] = (int16_t)dxp; fOff[o*2+1] = (int16_t)dyp;
+                }
             }
 
             // --- Beer-Lambert（厚いほど赤から吸われる）---
-            float d = p_absorb * samp_tw(thickBuf, x, y);
-            rr_ *= fexp(-d * (1.0f - DIFF_R));
-            rg_ *= fexp(-d * (1.0f - DIFF_G));
-            rb_ *= fexp(-d * (1.0f - DIFF_B));
+            float d = p_absorb * thick;
+            float trR = fexp(-d * (1.0f - DIFF_R));
+            float trG = fexp(-d * (1.0f - DIFF_G));
+            float trB = fexp(-d * (1.0f - DIFF_B));
 
             // --- 反射（この場面の「空」は背景そのもの）---
             float rxv = vx - 2 * dot * wx_, ryv = vy - 2 * dot * wy_, rzv = vz - 2 * dot * wz_;
@@ -1485,14 +1644,14 @@ static void shade_fluid() {
             fo *= fo * (3.0f - 2.0f * fo);
             float amb = 0.30f + 0.55f * clampf((sr + sg + sb) * 0.333f, 0, 1);
 
-            // ★屈折の色をそのまま持つので、後ろは透けない（fMul = 0）。
-            //   輪郭の1画素だけ、双一次で fMul→1 / fAdd→0 に落ちてアルファ合成になる。
-            fMul[o*3+0] = fMul[o*3+1] = fMul[o*3+2] = 0.0f;
-
+            // 掛ける項（＝後ろの絵の透け方）と足す項（＝反射・泡・鏡面）に分ける。
+            // 輪郭では双一次で fMul→1 / fAdd→0 に落ちて、そのままアルファ合成になる。
             float km = (1 - F) * (1 - fo);
-            float addR = rr_ * km + sr * F + fo * (1 - F) * amb * 0.92f;
-            float addG = rg_ * km + sg * F + fo * (1 - F) * amb * 0.95f;
-            float addB = rb_ * km + sb * F + fo * (1 - F) * amb * 1.00f;
+            fMul[o*3+0] = trR * km; fMul[o*3+1] = trG * km; fMul[o*3+2] = trB * km;
+
+            float addR = sr * F + fo * (1 - F) * amb * 0.92f;
+            float addG = sg * F + fo * (1 - F) * amb * 0.95f;
+            float addB = sb * F + fo * (1 - F) * amb * 1.00f;
 
             // --- Blinn-Phong。lightDir はワールドの発光方向（＝逆光）---
             float lx = -gsx, ly = -0.25f, lz = -gsz;
@@ -1511,7 +1670,7 @@ static void shade_fluid() {
 }
 
 // 流体を full-res 座標で読む。掛ける項・足す項は双一次、深度は最近傍4点の最小。
-static inline float fluid_tap(float fx, float fy, float* mul, float* add) {
+static inline float fluid_tap(float fx, float fy, float* mul, float* add, int* ox, int* oy) {
     int x0 = (int)floorf(fx - 0.5f), y0 = (int)floorf(fy - 0.5f);
     float ax = fx - 0.5f - x0, ay = fy - 0.5f - y0;
     if (x0 < 0) { x0 = 0; ax = 0; } if (x0 > RW - 2) { x0 = RW - 2; ax = 1; }
@@ -1526,10 +1685,47 @@ static inline float fluid_tap(float fx, float fy, float* mul, float* add) {
     if (depthBuf[i01] < z) z = depthBuf[i01];
     if (depthBuf[i10] < z) z = depthBuf[i10];
     if (depthBuf[i11] < z) z = depthBuf[i11];
+    size_t nn = (ax < 0.5f ? (ay < 0.5f ? i00 : i10) : (ay < 0.5f ? i01 : i11));
+    *ox = fOff[nn*2]; *oy = fOff[nn*2+1];
     return z;
 }
 
 // ================================================================ 合成
+// 背景とガラスを1枚に焼き込む（＝水を除いた絵）。
+// 水の屈折先はこれを画面上でずらして引くので、水の向こうにガラスや台座が透ける。
+static void bake_no_fluid() {
+    const size_t NP = (size_t)FW * FH;
+    noFluid.assign(NP, 0);
+    for (int y = 0; y < FH; ++y)
+        for (int x = 0; x < FW; ++x) {
+            size_t o = (size_t)y * FW + x;
+            float br, bg, bb; unpackc(bgClean[o], br, bg, bb, 1.0f);
+            int gc = gCov[o];
+            if (gc) {
+                float ir, ig, ib; unpackc(gBackP[o], ir, ig, ib, 1.0f);
+                float ar, ag, ab, mr, mg, mb;
+                unpackc(gAddP[o], ar, ag, ab, ADD_SCALE);
+                unpackc(gMulP[o], mr, mg, mb, 1.0f);
+                float t = gc * (1.0f / 255.0f);
+                br += (ar + mr * ir - br) * t;
+                bg += (ag + mg * ig - bg) * t;
+                bb += (ab + mb * ib - bb) * t;
+            }
+            noFluid[o] = packc(br, bg, bb, 1.0f);
+            int gn = grain_at(x, y);
+            bgOut[o] = rgb(cl255(clampf(br, 0, 1) * 255 + gn),
+                           cl255(clampf(bg, 0, 1) * 255 + gn),
+                           cl255(clampf(bb, 0, 1) * 255 + gn));
+        }
+}
+
+// 屈折先を拾う。画面の外に出たら端で止める（＝そこは暗い背景なので都合がよい）。
+static inline void sample_no_fluid(int x, int y, float& r, float& g, float& b) {
+    if (x < 0) x = 0; if (x > FW - 1) x = FW - 1;
+    if (y < 0) y = 0; if (y > FH - 1) y = FH - 1;
+    unpackc(noFluid[(size_t)y * FW + x], r, g, b, 1.0f);
+}
+
 static void composite() {
     memcpy(px.data(), bgOut.data(), (size_t)FW * FH * 4);
     // 触る必要のある矩形 = ガラス ∪ 流体
@@ -1564,10 +1760,14 @@ static void composite() {
                     int ofx = gCav[o] ? gOff[o*2] : 0, ofy = gCav[o] ? gOff[o*2+1] : 0;
                     float sx = (x + 0.5f + ofx) * invRS, sy = (y + 0.5f + ofy) * invRS;
                     if (sx > 0 && sy > 0 && sx < RW && sy < RH) {
-                        float m[3], a[3];
-                        float fz = fluid_tap(sx, sy, m, a);
+                        float m[3], a[3]; int fx2, fy2;
+                        float fz = fluid_tap(sx, sy, m, a, &fx2, &fy2);
                         if (fz < BIG && fz > gd) {
-                            ir = a[0] + m[0] * ir; ig = a[1] + m[1] * ig; ib = a[2] + m[2] * ib;
+                            // ★水の向こうは「水を除いた絵」を屈折ぶんずらして拾う。
+                            //   ずれが小さければガラスの構造がそのまま透ける（＝透明に見える）。
+                            float nr, ng, nb;
+                            sample_no_fluid(x + ofx + fx2, y + ofy + fy2, nr, ng, nb);
+                            ir = a[0] + m[0] * nr; ig = a[1] + m[1] * ng; ib = a[2] + m[2] * nb;
                         }
                     }
                 }
@@ -1579,10 +1779,13 @@ static void composite() {
                 baseR = br + (cr - br) * t; baseG = bg + (cg - bg) * t; baseB = bb + (cb - bb) * t;
             }
             if (!glassOnly) {
-                float m[3], a[3];
-                float fz = fluid_tap((x + 0.5f) * invRS, (y + 0.5f) * invRS, m, a);
+                float m[3], a[3]; int fx2, fy2;
+                float fz = fluid_tap((x + 0.5f) * invRS, (y + 0.5f) * invRS, m, a, &fx2, &fy2);
                 if (fz < BIG && fz < gd) {
-                    baseR = a[0] + m[0] * baseR; baseG = a[1] + m[1] * baseG; baseB = a[2] + m[2] * baseB;
+                    float nr, ng, nb;
+                    if (fx2 | fy2) sample_no_fluid(x + fx2, y + fy2, nr, ng, nb);
+                    else { nr = baseR; ng = baseG; nb = baseB; }
+                    baseR = a[0] + m[0] * nr; baseG = a[1] + m[1] * ng; baseB = a[2] + m[2] * nb;
                 }
             }
             int gn = grain_at(x, y);
@@ -1688,11 +1891,14 @@ static void set_level(int lv) {
     // 画面上 350px（960 幅）を、背景シリンダまでの距離 (camR + BK_R) でワールドに直す。
     { float sx = 1.733f * G_H, sy = 1.733f * G_H; GLOW_ISX = 1.0f / (sx * sx); GLOW_ISY = 1.0f / (sy * sy); }
     maxN = (int)(cav_volume_to(g_rimY()) * REST_DENS * 1.06f);
+    calc_scale();
 }
 
 KEEP void sim_reset() {
     grid.assign((size_t)GX * GY * GZ * 4, 0.0f);
+    nrmGrid.assign((size_t)GX * GY * GZ * 4, 0.0f);
     build_wall_lut();
+    calc_scale();
     setup_camera();
     pourPhase = 0.0f;
     p_pouring = (p_scene != 2);
@@ -1722,6 +1928,7 @@ KEEP int sim_init(int seed, int) {
     foamTmp.assign((size_t)TW * THH, 0.0f);
     fMul.assign((size_t)FW * FH * 3, 1.0f);
     fAdd.assign((size_t)FW * FH * 3, 0.0f);
+    fOff.assign((size_t)FW * FH * 2, 0);
     set_level(p_level);
     sim_reset();
     return 1;
@@ -1730,7 +1937,7 @@ KEEP int sim_init(int seed, int) {
 KEEP void sim_set(int id, double v) {
     switch (id) {
     case 0: STIFFNESS = (float)v; break;
-    case 1: GRAV = (float)v; break;
+    case 1: GRAV = (float)v; calc_scale(); break;
     case 2: SUBSTEP = (int)(v + 0.5); break;
     case 3: camAz = (float)v * 0.0174532925f; setup_camera(); bakeDirty = true; break;
     case 4: camEl = (float)v * 0.0174532925f; setup_camera(); bakeDirty = true; break;
@@ -1741,7 +1948,10 @@ KEEP void sim_set(int id, double v) {
     case 9: p_mode = (int)(v + 0.5); break;
     case 10: { int lv = (int)(v + 0.5); if (lv != p_level) { set_level(lv); sim_reset(); } break; }
     case 11: DYN_VISC = (float)v; break;
-    case 12: p_pour = clampf((float)v, 0.2f, 3.0f); break;
+    case 12: p_flow  = clampf((float)v, 1.0f, 300.0f); break;
+    case 18: p_spout = clampf((float)v, 0.15f, 4.0f); break;
+    case 19: p_tilt  = clampf((float)v, -45.0f, 45.0f); break;
+    case 20: p_tension = clampf((float)v, 0.0f, 6.0f); calc_tension(); break;
     case 13: p_hud = v > 0.5 ? 1 : 0; break;
     case 14: set_rs((int)(v + 0.5)); break;
     case 15: p_fill = clampf((float)v, 0.0f, 0.95f); break;
@@ -1767,6 +1977,16 @@ KEEP double sim_get(int id) {
     case 6: return (double)(p_pouring && waterLevel < p_fill ? 1 : 0);
     case 7: return tBake;
     case 8: return (double)SUBSTEP;   // レベルを変えると C 側で引き直すので JS から読み戻す
+    // ---- 物理スケール（HUD と自己テスト用）----
+    case 9:  return (double)MM_PER_CELL;                       // 1マス [mm]
+    case 10: return (double)MS_PER_TU;                         // 1tu [ms]
+    case 11: return (double)(GLASS_CC * cav_volume_to(g_floorY() + waterLevel * (g_rimY() - g_floorY()))
+                             / cav_volume_to(g_rimY()));       // 入っている水 [cc]
+    case 12: return (double)GLASS_CC;                          // グラスの容量 [cc]
+    case 13: return (double)(SUBSTEP * DT * MS_PER_TU);        // 1コマで進む物理時間 [ms]
+    case 14: return (double)(G_H * MM_PER_CELL);               // グラスの高さ [mm]
+    case 15: return (double)(2.0f * G_RMAX * MM_PER_CELL);     // 外径 [mm]
+    case 16: return (double)(2.0f * sqrtf(((p_flow*1000.0f)/(p_spout*1000.0f)) / 3.14159265f)); // 注ぎ口の直径 [mm]
     default: return 0;
     }
 }
@@ -1809,9 +2029,10 @@ KEEP uint32_t* sim_render() {
     if (p_hud) {
         char buf[192];
         Olivec_Canvas oc = olivec_canvas(px.data(), FW, FH, FW);
-        snprintf(buf, sizeof buf, "GLASS  MLS-MPM %zu  water %.0f%%  %s",
-                 pars.size(), waterLevel * 100.0f,
-                 (p_pouring && waterLevel < p_fill) ? "pouring" : "-");
+        snprintf(buf, sizeof buf, "GLASS %.0fcc (%.0fx%.0fmm)  water %.0fcc  pour %.0fcc/s %.2fm/s d%.1fmm  1cell=%.2fmm 1frame=%.1fms",
+                 GLASS_CC, 2.0f * G_RMAX * MM_PER_CELL, G_H * MM_PER_CELL,
+                 (float)sim_get(11), p_flow, p_spout, (float)sim_get(16),
+                 MM_PER_CELL, SUBSTEP * DT * MS_PER_TU);
         olivec_text(oc, buf, 14, 12, olivec_default_font, 2, rgb(150, 170, 205));
     }
     return px.data();
@@ -1842,12 +2063,18 @@ int main(int argc, char** argv) {
     if (const char* e = getenv("SMOOTH")) sim_set(8, atof(e));
     if (const char* e = getenv("MODE"))   sim_set(9, atof(e));
     if (const char* e = getenv("VISC"))   sim_set(11, atof(e));
-    if (const char* e = getenv("POUR"))   sim_set(12, atof(e));
+    if (const char* e = getenv("FLOW"))   sim_set(12, atof(e));
+    if (const char* e = getenv("SPOUT"))  sim_set(18, atof(e));
+    if (const char* e = getenv("TILT"))   sim_set(19, atof(e));
+    if (const char* e = getenv("TENS"))  sim_set(20, atof(e));
     if (const char* e = getenv("RS"))     sim_set(14, atof(e));
     if (const char* e = getenv("FOAM"))   sim_set(17, atof(e));
     if (const char* e = getenv("HUD"))    sim_set(13, atof(e));
+    int nstep = 1;
+    if (const char* e = getenv("NSTEP")) nstep = atoi(e);
+    if (nstep < 1) nstep = 1;
     auto t0 = std::chrono::high_resolution_clock::now();
-    for (int i = 0; i < frames; ++i) sim_step(1);
+    for (int i = 0; i < frames; ++i) sim_step(nstep);
     auto t1 = std::chrono::high_resolution_clock::now();
     double ms = frames ? std::chrono::duration<double, std::milli>(t1 - t0).count() / frames : 0;
     sim_render();
@@ -1866,8 +2093,14 @@ int main(int argc, char** argv) {
     size_t n = pars.size() ? pars.size() : 1;
     printf("%s  particles=%zu/%d  %.1f ms/frame (%d substeps)  grid %dx%dx%d\n",
            out, pars.size(), maxN, ms, SUBSTEP, GX, GY, GZ);
-    printf("     glass: Rmax=%.1f H=%.1f floor=%.1f wtop=%.2f | cam dist=%.0f el=%.0f | bake %.0f ms\n",
-           G_RMAX, G_H, G_FLOOR, G_WTOP, camR, camEl / 0.0174532925f, tBake);
+    printf("     glass: %.0f cc  %.0f x %.0f mm  |  1cell = %.3f mm   1tu = %.2f ms   1substep = %.2f ms   1frame = %.2f ms\n",
+           GLASS_CC, 2.0f * G_RMAX * MM_PER_CELL, G_H * MM_PER_CELL,
+           MM_PER_CELL, MS_PER_TU, DT * MS_PER_TU, SUBSTEP * DT * MS_PER_TU);
+    printf("     surf : gamma=%.2f  capillary length = %.2f cells (%.2f mm)  tension x%.2f\n",
+           gammaSim, 2.71f / MM_PER_CELL, 2.71f, p_tension);
+    printf("     pour : %.0f cc/s  %.2f m/s  spout d=%.1f mm  |  water %.0f cc  (%.0f%% of height)  |  sim %.2f s\n",
+           p_flow, p_spout, (float)sim_get(16), (float)sim_get(11), waterLevel * 100.0f,
+           frames * SUBSTEP * DT * MS_PER_TU * 0.001f);
     printf("     density mean=%.2f min=%.2f max=%.2f (rest %.1f) | vmax=%.2f foammax=%.2f | water %.0f%% | filt<=%d px\n",
            ds / n, dmin, dmax, REST_DENS, vmax, fmax, waterLevel * 100.0f, filt_size_max);
     printf("     naiwake/frame: MPM %.1f  depth %.1f  filter %.1f  shade %.1f  composite %.1f ms  drawn %ld\n",

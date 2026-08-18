@@ -44,6 +44,11 @@
     ただし <b>屈折の先は「真後ろの背景」ではなく、屈折方向で引き直した実際のシーン</b> です。
     逆光なので、これをしないと飛沫が白いモヤになります。<br>
     <b>ガラスと背景はカメラが止まっている間だけ 1 回焼きます</b>。視点を動かすと焼き直しに 1 秒ほど掛かります。<br>
+    <b>単位は実寸です。</b> グラスを 180cc と決めると 1マス = 1.77mm、重力 0.3 から 1コマ = 4.0ms が決まり、
+    グラスは 58 × 96mm になります。注ぎ口も cc/s と m/s で指定します
+    （既定 30cc/s・0.8m/s ＝ ピッチャーからふつうに注ぐ速さ。蛇口全開は 100〜200cc/s）。<br>
+    <b>ただし表示は実時間の 7 倍ほどスロー</b>です。1 コマで進む物理時間が 4ms なのに、
+    描くのに 28ms かかるからです。「進む速さ」を上げると実時間に近づきます。<br>
     <b>水面をクリック</b>すると叩けます。<b>⛶ フルスクリーン</b>（または F キー）。
   </p>
   <canvas id="cv"></canvas>
@@ -56,12 +61,16 @@
 "use strict";
 // id は sim_set の番号。
 const SLIDERS = [
-  { id:12, label:"注ぐ勢い",                   min:0.2, max:2.5, step:0.05, val:1.0,  dec:2 },
-  { id:15, label:"目標の水位",                 min:0.0, max:0.92,step:0.02, val:0.55, dec:2 },
+  // ★注ぎ口は物理量で持つ。180cc のグラスに対して何 cc/s・何 m/s なのかを直に指定する。
+  //   （蛇口全開 = 100〜200 cc/s、ピッチャーからゆっくり = 20〜40 cc/s）
+  { id:12, label:"流量 [cc/s]",                min:5,   max:150, step:1,    val:30,   dec:0 },
+  { id:18, label:"注ぎ口の速さ [m/s]",          min:0.2, max:3.0, step:0.05, val:0.80, dec:2 },
+  { id:19, label:"注ぐ角度 [°]（鉛直から）",     min:-40, max:40,  step:1,    val:15,   dec:0 },
+  { id:15, label:"目標の水位",                 min:0.0, max:0.92,step:0.02, val:0.50, dec:2 },
   { id:17, label:"泡（気泡の白さ）",            min:0,   max:1.5, step:0.05, val:0.35, dec:2 },
   { id:2,  label:"サブステップ",               min:1,   max:8,   step:1,    val:3,    dec:0 },
-  { id:0,  label:"剛性 (Tait の k)",            min:1,   max:12,  step:0.5,  val:3,    dec:1 },
-  { id:1,  label:"重力",                       min:0,   max:1.0, step:0.02, val:0.3,  dec:2 },
+  { id:0,  label:"剛性 (Tait の k)",            min:1,   max:40,  step:1,    val:20,   dec:0 },
+  { id:1,  label:"重力",                       min:0.05,max:1.0, step:0.02, val:0.3,  dec:2 },
   { id:11, label:"動粘性",                     min:0,   max:0.6, step:0.02, val:0.1,  dec:2 },
   { id:6,  label:"球の半径 (マス)",             min:0.4, max:1.0, step:0.02, val:0.62, dec:2 },
   { id:8,  label:"表面の平滑化",                min:0.4, max:2.5, step:0.05, val:1.25, dec:2 },
@@ -83,10 +92,13 @@ const LEVELS = [["Rmax 8.5  満杯 1.9万（軽い）","0"],
                 ["Rmax 34   満杯 121万（据え置き機向け）","6"]];
 const RESO = [["高精細（全解像度・既定）","1"],["標準（1/2 解像度・軽い）","2"]];
 const SCENES = [["空のグラスに注ぐ（既定）","0"],["半分入った所から注ぐ","1"],["注がない（静かな水）","2"]];
+// ★1コマ 28ms のうち物理は 5ms しかない（残りは描画）。描画1回に対して物理を
+//   複数回進めると、絵の滑らかさと引き換えに実時間に近づく。既定の 1 回だと約 7 倍スロー。
+const STEPS = [["1x（なめらか）","1"],["2x","2"],["3x","3"],["4x（速い・カクつく）","4"]];
 
 const $=id=>document.getElementById(id);
 const cv=$("cv"), ctx=cv.getContext("2d"), panel=$("panel"), statusEl=$("status");
-let M=null, api={}, W=0, H=0, img=null, lastT=0, fpsAvg=0, pourOn=true;
+let M=null, api={}, W=0, H=0, img=null, lastT=0, fpsAvg=0, pourOn=true, nStep=1;
 
 createSim().then(mod=>{
   M=mod;
@@ -140,6 +152,7 @@ function buildPanel(){
     if(subSlider){ const n=api.get(8); subSlider.r.value=n; subSlider.val.textContent=String(n|0); }
   }, "290px");
   mkSel("解像度", RESO, "1", v=>api.set(14,v), "220px");
+  mkSel("進む速さ（描画1回あたりの物理回数）", STEPS, "1", v=>{ nStep=v; }, "270px");
   mkSel("場面", SCENES, "0", v=>api.action(v), "230px");
   mkSel("表示", MODES.map((t,i)=>[t,String(i)]), "0", v=>api.set(9,v), "150px");
 
@@ -163,11 +176,13 @@ function blit(){ const p=api.render(); img.data.set(M.HEAPU8.subarray(p,p+W*H*4)
 function loop(ts){
   if(lastT){ const f=1000/(ts-lastT); fpsAvg = fpsAvg? fpsAvg*0.9+f*0.1 : f; }
   lastT=ts;
-  api.step(1); blit();
-  const n=api.get(0)|0, mx=api.get(4)|0, lv=api.get(3), pouring=api.get(6)>0.5;
-  setText(statusEl, `${fpsAvg.toFixed(0)} fps   粒子 ${n.toLocaleString()} / ${mx.toLocaleString()}   `+
-                    `水位 ${(lv*100).toFixed(0)}%   ${pouring?"注いでいます":"停止"}   `+
-                    `焼き ${api.get(7).toFixed(0)} ms`);
+  api.step(nStep); blit();
+  const n=api.get(0)|0, cc=api.get(11), glass=api.get(12), pouring=api.get(6)>0.5;
+  const physMs=api.get(13)*nStep;                    // 1描画コマで進む物理時間 [ms]
+  const slow=fpsAvg>0 ? (1000/fpsAvg)/physMs : 0;    // 実時間の何倍スローか
+  setText(statusEl, `${fpsAvg.toFixed(0)} fps   ${glass.toFixed(0)}cc のグラスに 水 ${cc.toFixed(0)}cc   `+
+                    `${pouring?"注いでいます":"停止"}   粒子 ${n.toLocaleString()}   `+
+                    `1コマ ${physMs.toFixed(1)}ms（実時間の ${slow.toFixed(1)} 倍スロー）`);
   requestAnimationFrame(loop);
 }
 
